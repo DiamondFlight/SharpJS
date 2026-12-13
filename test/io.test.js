@@ -40,7 +40,8 @@ test('CM1 export can be read back', () => {
   const { text, filename } = exportSounding(s, 'CM1');
   assert.equal(filename, 'input_sounding.txt');
   const back = parseSounding(text);
-  assert.equal(back.Sounding.Slice.length, s.Sounding.Slice.length - 1);
+  // The CM1 header is the surface level and is read back as one.
+  assert.equal(back.Sounding.Slice.length, s.Sounding.Slice.length);
   // CM1 heights are above ground; compare temperature 3 km above the surface
   const sfc = s.Sounding.Slice[0][1];
   const t3 = (snd, base) => snd.Sounding.Slice.find((r) => r[1] - base >= 3000)[2];
@@ -80,7 +81,8 @@ test('fromArrays: Kelvin, RH, u/v in m/s, omega, computed heights, any order', (
   assert.ok(Math.abs(sfc[5] - 5 * 1.943844) < 0.01, 'wind speed in knots');
   assert.equal(Math.round(sfc[4]), 180, 'v=+5 is a south wind');
   const top = s.Sounding.Slice.at(-1);
-  assert.ok(top[1] > 9000 && top[1] < 9700, 'hypsometric 300 mb height');
+  // Virtual-temperature hypsometric height: 9711.9 m (MetPy thickness_hydrostatic 9711.8 m).
+  assert.ok(top[1] > 9000 && top[1] < 9750, 'hypsometric 300 mb height');
   assert.equal(s.Sounding.OMEGA[2], 0.004, '-omega/50 at 700 mb');
   assert.equal(s.meta.isModel, true);
 });
@@ -131,4 +133,10 @@ test('toSounding / withLocation', () => {
   withLocation(parsed, { lat: 42.93, lon: 281.3 });
   assert.equal(parsed.Coords.lat, 42.93);
   assert.ok(Math.abs(parsed.Coords.lon - -78.7) < 1e-9, 'longitude wrapped to [-180, 180]');
+});
+
+test('COD model soundings are detected by their header, and other text is refused by parseCod', () => {
+  assert.equal(isCodText('MODEL GRIDDED SOUNDING PLOTTING\n...'), true);
+  assert.equal(isCodText('%TITLE%\n KOUN 990504/0000\n%RAW%\n%END%'), false);
+  assert.throws(() => parseCod('%TITLE%\n KOUN\n%RAW%\n%END%'), /not a COD sounding file/);
 });

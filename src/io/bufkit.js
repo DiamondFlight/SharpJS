@@ -142,7 +142,9 @@ export function parseBufkit(text, options = {}) {
     let DWPT = r[iD];
     if (x >= LastMoisture) DWPT = DewFromTRh(r[iT], LastRH);
     const omega = iO !== -1 && r[iO] !== -9999 ? r[iO] / 30 : 0;
-    return [r[iP], r[iH], r[iT], DWPT, r[iWD], r[iWS], omega];
+    // BUFKIT OMEG is Pa/s (negative = upward), the unit SHARPpy's decoder passes to the profile.
+    const omegaPas = iO !== -1 && r[iO] !== -9999 ? r[iO] : -9999;
+    return [r[iP], r[iH], r[iT], DWPT, r[iWD], r[iWS], omega, omegaPas];
   });
   Slices.sort((a, b) => b[0] - a[0]);
 
@@ -185,16 +187,20 @@ export function parseBufkit(text, options = {}) {
   }
   ProcessedSounding.Sounding.OMEGA = Slices.map((k) => k[6]);
 
+  // Omega goes into the slice's OM field (index 7, read by GetLayerByPres(...).OM) in Pa/s.
+  // Sounding.OMEGA above keeps the scaled values the chart's omega bars draw.
   for (let x = 0; x < ProcessedSounding.Sounding.Slice.length; x++) {
-    ProcessedSounding.Sounding.Slice[x].push(Slices[x][6]);
-    ProcessedSounding.Sounding.Slice[x][6] = wetbulb(ProcessedSounding.Sounding.Slice[x][0], ProcessedSounding.Sounding.Slice[x][2], ProcessedSounding.Sounding.Slice[x][3]);
+    const src = Slices[x];
+    if (src && src[0] === ProcessedSounding.Sounding.Slice[x][0]) {
+      ProcessedSounding.Sounding.Slice[x][7] = src[7];
+    }
   }
 
   for (let x = 0; x < ProcessedSounding.Sounding.TW.length; x++) {
     const TWI = ProcessedSounding.Sounding.TW[x];
     const Layer = GetLayerByPres(ProcessedSounding.Sounding, TWI.P);
     TWI.WB = wetbulb(Layer.P, Layer.T, Layer.D);
-    TWI.VT = VirtTemp(Layer, ProcessedSounding.Sounding.P[0], false, true);
+    TWI.VT = VirtTemp(Layer, Layer.P, false, true); // Tv at the level's own pressure (SHARPpy vtmp)
   }
 
   ProcessedSounding.meta = {

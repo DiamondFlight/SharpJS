@@ -17,7 +17,7 @@ import {
   mean_rh_in_layer, GetCapeColor, CToF, UpdateCSMotStorm, UpdatePresets, VaporPressure, FtoC,
   GetAngleFromVector, theta, getLayersWithinBounds, wetlift
 } from "../calc/skewtCalcs.js";
-import { ConvertToRaw, ln, lerp, noop, arrayIndex, absoluteValue } from '../io/general.js';
+import { ConvertToRaw, ln, lerp, noop, arrayIndex, absoluteValue, KTStoMPS } from '../io/general.js';
 import { directionTo, distanceMiles, findNearbyTown } from '../io/nearby_town.js';
 import { setColorMode } from '../settings/colors.js';
 
@@ -54,6 +54,14 @@ function cff(c1,c2){
   } else {
     return c1;
   }
+}
+
+function colorWithAlpha(hex, alpha) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return 'rgba(0,0,0,0)';
+  const red = parseInt(hex.slice(1, 3), 16);
+  const green = parseInt(hex.slice(3, 5), 16);
+  const blue = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${red},${green},${blue},${alpha})`;
 }
 
 /**
@@ -299,6 +307,10 @@ export function createEngine(root, options = {}) {
 // single-file script so changes can be compared side by side with older SharpJS builds.
 // ---------------------------------------------------------------------------------------------
 const SKEWT_DISPLAY_SETTINGS = {
+  showSkewTHGZHighlight: true,
+  hgzHighlightColor: '#FFFFFF',
+  showSkewTDGZHighlight: true,
+  dgzHighlightColor: '#FFA500',
   showSkewTTemperatureLines: true,
   showSkewTFZL: true,
   showSkewTWBZ0: true,
@@ -307,6 +319,7 @@ const SKEWT_DISPLAY_SETTINGS = {
   showSkewTMoistAdiabats: true,
   showSkewTEL: true,
   showSkewTPBL: true,
+  showSkewTMaxLapseRate: true,
   showSkewTInflowLayer: true,
   showSkewTWetBulb: true,
   showSkewTVirtualTemperature: true,
@@ -326,6 +339,24 @@ const HODOGRAPH_DISPLAY_SETTINGS = {
   hodographMaxHeight: 12000,
   showHodographMap: true,
 };
+const PARCEL_INSET_SETTINGS = {
+  showPI_ECape: true,
+  showPI_NCAPE: true,
+  showPI_CAPE: true,
+  showPI_3CAPE: true,
+  showPI_36CAPE: false,
+  showPI_6CAPE: true,
+  showPI_SUBDGZCAPE: false,
+  showPI_DGZCAPE: false,
+  showPI_SUBHGZCAPE: false,
+  showPI_HGZCAPE: false,
+  showPI_CINH: true,
+  showPI_LCL: true,
+  showPI_LFC: true,
+  showPI_EL: true,
+  showPI_MPL: false,
+  showPI_LI: false,
+}
 const elementCache = new Map();
 /** Root-scoped replacement for document.getElementById (elements carry data-sjs="<id>").
  * @param {*} id Parameter for $.
@@ -364,6 +395,63 @@ skv.tlx = marginLeft;
 skv.tly = marginTop;
 skv.brx = 800;
 skv.bry = 800;
+
+/** Internal canvas sizes, by data-sjs name. Each canvas has the shape of its Screenshot()
+ * rectangle on the 2000 x 1200 export, and styles.js puts it in the same rectangle on the page,
+ * so a canvas pixel is square in both (1:1, no stretching). The skew-T keeps its 800 px height
+ * (the pressure axis, skv.bry) and takes the extra width; text panels keep their width and take
+ * the slot's height. Values4, verticalBar and Values8 draw on fixed grids, which are fitted with
+ * a one-axis transform plus fillTextUpright() so their text keeps its proportions. */
+const CANVAS_SIZE = {
+  skewT: { w: 900, h: 800 },        // slot 810 x 720 (overhangs match)
+  skewTNumbers: { w: 900, h: 40 },  // slot 900 x 40
+  barbs: { w: 111, h: 800 },        // slot 100 x 720
+  verticalBar: { w: 237, h: 800 },  // slot 214 x 721; 400 x 800 grid
+  hodograph: { w: 900, h: 800 },    // slot 900 x 800 (overhangs match)
+  Values1: { w: 900, h: 218 },      // slot 825 x 200
+  Values2: { w: 300, h: 218 },      // slot 275 x 200 (lapse-rate box)
+  Values2Storm: { w: 500, h: 364 }, // slot 275 x 200 (storm-motion box)
+  Values4: { w: 720, h: 800 },      // slot 360 x 400; 800 x 800 grid
+  Values5: { w: 540, h: 400 },      // slot 540 x 400
+  // VWP layout
+  hodographVWP: { w: 800, h: 800 }, // slot 1200 x 1200
+  Values5VWP: { w: 540, h: 297 },   // slot 800 x 440
+  Values7: { w: 700, h: 193 },      // slot 800 x 220
+  Values8: { w: 1037, h: 700 },     // slot 800 x 540; 900 x 700 grid
+  // Dropsonde mode has its own layout and keeps the earlier sizes
+  skewTDropsonde: { w: 800, h: 800 },
+  skewTNumbersDropsonde: { w: 800, h: 45 },
+  barbsDropsonde: { w: 100, h: 800 },
+};
+
+/** Returns the internal size for a canvas in the current layout (default, VWP or dropsonde).
+ * @param {string} name Canvas data-sjs name: skewT, skewTNumbers, barbs or hodograph.
+ * @returns {{w: number, h: number}} Width and height in canvas pixels.
+ */
+function canvasSize(name) {
+  if (name === "hodograph") return VWPActive ? CANVAS_SIZE.hodographVWP : CANVAS_SIZE.hodograph;
+  if (name === "Values5") return VWPActive ? CANVAS_SIZE.Values5VWP : CANVAS_SIZE.Values5;
+  if (root.querySelector(".sjs-viz.dropsonde-mode") && CANVAS_SIZE[name + "Dropsonde"]) {
+    return CANVAS_SIZE[name + "Dropsonde"];
+  }
+  return CANVAS_SIZE[name];
+}
+
+/** Draws text upright under a transform that scales x by sx (and y by 1): the glyphs are
+ * scaled by sx in both directions, so they keep the width they had and are not squeezed.
+ * @param {CanvasRenderingContext2D} ctx Context to draw on.
+ * @param {string} text Text to draw.
+ * @param {number} x Grid x.
+ * @param {number} y Grid y (baseline).
+ * @param {number} sx The transform's horizontal scale.
+ */
+function fillTextUpright(ctx, text, x, y, sx) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(1, sx);
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
 skv.hspread = 90;
 skv.vspread = 70;
 skv.brtemp = 50;
@@ -1095,7 +1183,6 @@ function isUsableHodographWind(slice) {
  */
 function resolveHodographSrhFillLayer(Sounding, inflow) {
   if (!Sounding) return null;
-  const sfc = GetLayerByHght(Sounding, "SFC");
   if (inflow && inflow !== false && inflow.Top != null && inflow.Top !== 999 && inflow.Bot) {
     const bot = inflow.isSfc === true ? GetLayerByPres(Sounding, "SFC") : GetLayerByPres(Sounding, inflow.Bot);
     const top = GetLayerByPres(Sounding, inflow.Top);
@@ -1103,12 +1190,13 @@ function resolveHodographSrhFillLayer(Sounding, inflow) {
       return { bot, top };
     }
   }
+  // No effective inflow layer -> no fill (SHARPpy likewise only marks the effective inflow layer).
   return null;
 }
 
 /**
  * Shade the area swept between the selected storm motion (RM by default)
- * and the hodograph curve. Uses effective inflow when it exists, else 0-3 km.
+ * and the hodograph curve over the effective inflow layer; nothing is shaded without one.
 
  * @param {*} ctx Parameter for drawHodographStormMotionFill.
  * @param {*} Sounding Parameter for drawHodographStormMotionFill.
@@ -1492,7 +1580,10 @@ function drawHodograph3D(Json, ghst= false, comparisonSoundings=[]){
   }
   if (HODOGRAPH_DISPLAY_SETTINGS.showHodographCustomMeanMotions) {
     dataTraces.push(...addStormMotionLine("Mean Motion", BRM.MM, cff("#743705", "#a54f08"), 3, activeMotionHeight(Motions.MM), "MM"));
-    dataTraces.push(...addStormMotionLine("Custom Motion", CUMot, cff("#f00", "#500"), 3, activeMotionHeight(CUMot), "CM"));
+    // CUMot is stored as (u, v) while addStormMotionLine expects GetBM's chart frame (u, -v).
+    // When CUMot is the active motion, the CSMot.y flip above has already converted it.
+    const customChart = CSMot === CUMot ? CUMot : { x: CUMot.x, y: -CUMot.y };
+    dataTraces.push(...addStormMotionLine("Custom Motion", customChart, cff("#f00", "#500"), 3, activeMotionHeight(CUMot), "CM"));
   }
   if (HODOGRAPH_DISPLAY_SETTINGS.showHodographCorfidiMotions) {
     dataTraces.push(...addStormMotionLine("Corfidi Upshear Vector", BRM.US, cff("#0ff", "#055"), 3, activeMotionHeight(Motions.US), "UP"));
@@ -1662,8 +1753,9 @@ function DrawHodograph(Json, ghst = false, comparisonSoundings = []) {
   const element = $("hodograph3d");
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 800;
-  Canv.height = 800;
+  const hodoSize = canvasSize("hodograph");
+  Canv.width = hodoSize.w;
+  Canv.height = hodoSize.h;
 
   if (Display3DHodograph){
     element.style.visibility = "visible";
@@ -1831,8 +1923,16 @@ function DrawHodograph(Json, ghst = false, comparisonSoundings = []) {
     ctx.fillStyle = cff("rgba(200,200,200,1)", "rgba(50, 50, 50, 1)");
     ctx.textAlign = "left";
     const speedLabel = useImperialUnits === 2 ? Math.round(KtsToMph(i)) : i;
-    ctx.fillText(speedLabel, Center.x / 2 + i * Scale / 10 - 5, Center.y / 2 + 3 + 10);
-    ctx.fillText(speedLabel, Center.x / 2 - i * Scale / 10 - 5, Center.y / 2 + 3 + 10);
+    // Skip x-axis labels that would be cut off at the canvas edge (the canvas is wider than tall).
+    const labelFits = (x) => {
+      const m = ctx.getTransform();
+      const left = m.a * x + m.e;
+      return left >= 0 && left + m.a * ctx.measureText(`${speedLabel}`).width <= Canv.width;
+    };
+    const xRight = Center.x / 2 + i * Scale / 10 - 5;
+    const xLeft = Center.x / 2 - i * Scale / 10 - 5;
+    if (labelFits(xRight)) ctx.fillText(speedLabel, xRight, Center.y / 2 + 3 + 10);
+    if (labelFits(xLeft)) ctx.fillText(speedLabel, xLeft, Center.y / 2 + 3 + 10);
     ctx.textAlign = "center";
     ctx.fillText(speedLabel, Center.x / 2 + 10, Center.y / 2 - i * Scale / 10 + 3);
     ctx.fillText(speedLabel, Center.x / 2 + 10, Center.y / 2 + i * Scale / 10 + 3);
@@ -2289,8 +2389,9 @@ function DrawSkewNumbers() {
   const ctx = Canv.getContext("2d");
   const dropsondeMode = !!root.querySelector(".sjs-viz.dropsonde-mode");
 
-  Canv.width = 800;
-  Canv.height = 45;
+  const numbersSize = canvasSize("skewTNumbers");
+  Canv.width = numbersSize.w;
+  Canv.height = numbersSize.h;
 
   ctx.fillStyle = dropsondeMode ? "#0a0c0e" : cff("rgba(0,0,0,0)", 'rgba(255,255,255,1)');
   ctx.fillRect(0,0,1000,1000);
@@ -2653,8 +2754,9 @@ function DrawBarbs(Sounding, comparisonSoundings = []) {
   const Canv = $("barbs");
   const ctx = Canv.getContext("2d");
 
-  Canv.height = 800;
-  Canv.width = 100;
+  const barbsSize = canvasSize("barbs");
+  Canv.height = barbsSize.h;
+  Canv.width = barbsSize.w;
 
   //ctx.fillStyle = cff("rgba(0,0,0,1)", "rgba(255,255,255,1)");
   //ctx.fillRect(0, 0, 1000, 1000);
@@ -2987,7 +3089,7 @@ function DrawLine(Sounding, type, ghost = false, overrideColor = null) {
     const v1 = OBJ[EndVar];
     const v2 = OBJ2[EndVar];
     if (!Number.isFinite(v1) || !Number.isFinite(v2)) continue;
-    if (v1 < -90 || v1 > 60 || v2 < -90 || v2 > 60) continue;
+    if (v1 < -120 || v1 > 60 || v2 < -120 || v2 > 60) continue;
     let PosX = LevelToSkewNum(OBJ.P, Loop[0].P);
     let PosY = PressuretoSkew(OBJ.P, Loop[0].P);
     let Ratio = GetSkewRatio(OBJ[EndVar]);
@@ -3013,6 +3115,8 @@ function DrawLine(Sounding, type, ghost = false, overrideColor = null) {
 
   if (Layers.length > 0 && !ghost && !overrideColor && !isDropsondeSounding(Sounding)) { // Don't draw hail growth zone for comparison / dropsonde lines
     let Start = GetLayerByTemp(Sound, -10);
+    // No -10 C level in the data (OutOfRange): no hail growth zone to shade.
+    if (!Start || Start.OutOfRange) return;
 
     if (Start.T < -10){
       let CheckEnd = GetLayerByPres(Sound, "Last");
@@ -3024,7 +3128,7 @@ function DrawLine(Sounding, type, ghost = false, overrideColor = null) {
     
     let End = GetLayerByTemp(Sound, -30);
 
-    if (End == false) {
+    if (End == false || End.OutOfRange) {
       End = GetLayerByPres(Sound, "Last");
     }
 
@@ -3125,7 +3229,9 @@ function moist_adiabat(thta, style = null) {
   for (var pres = adiabatBot; pres >= adiabatTop; pres -= 10) {
     // temp = 2;
     let t3 = wetlift(plcl, tlcl, pres);
-    var temp = virtemp(pres, t3, t3);
+    // Background moist adiabats are temperature, as in SHARPpy skew.py draw_moist_adiabat
+    // (only the parcel trace uses virtual temperature).
+    var temp = t3;
     let x = LevelToSkewNum(pres, adiabatBot);
     let y = PressuretoSkew(pres, adiabatBot);
     let r = GetSkewRatio(temp);
@@ -3238,13 +3344,20 @@ var __ShowECape = true;
  * @param {*} HeaderSize Parameter for ValuesKeyRep.
  * @returns {*} Result of the function.
  */
-function ValuesKeyRep(Text, Scaler, Add, Total, ST, HeaderSize) {
+function ValuesKeyRep(Text, Scaler, Add, Total, ST, HeaderSize, ifTitle=false, ifMax=0) {
   const Canv = $("Values1");
   const ctx = Canv.getContext("2d");
 
-  ctx.font = `bold ${HeaderSize}px ${globalFont}`;
-  ctx.textAlign = "center";
-  ctx.fillText(Text, Canv.width * (ST + Scaler / Total), Canv.height * 0.15);
+  if (ifTitle){
+    ctx.font = `700 ${HeaderSize+2}px ${globalFont}`;
+    ctx.textAlign = "left";
+    ST = 0.05 - 0.02 * Total/ifMax;
+  } else {
+    ctx.font = `600 ${HeaderSize}px ${globalFont}`;
+    ctx.textAlign = "center";
+  }
+  
+  ctx.fillText(Text, Canv.width * (ST + Scaler / Total), Canv.height * 0.14);
   return Scaler + Add;
 }
 
@@ -3255,8 +3368,8 @@ function DrawValuesKey() {
   const Canv = $("Values1");
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 1200 * .75;
-  Canv.height = 1200 * .75 * 86.425/387.462;
+  Canv.width = CANVAS_SIZE.Values1.w;
+  Canv.height = CANVAS_SIZE.Values1.h;
 
   ctx.fillStyle = cff('rgba(0,0,0,1)', 'rgba(255,255,255,1)');
   ctx.fillRect(0,0,1000,1000);
@@ -3265,25 +3378,42 @@ function DrawValuesKey() {
   let typeR = "Parcel";
 
   let Scaler = 0;
-  let ST = 0.085;
-  let Total = 33;
+  let ST = 0.01;
+  let Total = 6.5;
+  let Max = 6.5;
 
-  let HeaderSize = Canv.width / 42.5;
+  for (const key of Object.keys(PARCEL_INSET_SETTINGS)) {
+    if (typeof PARCEL_INSET_SETTINGS[key] === 'boolean') {
+      if (PARCEL_INSET_SETTINGS[key]){
+        Total += PARCEL_INSET_SETTINGS_SCALE[key];
+      }
+      Max += PARCEL_INSET_SETTINGS_SCALE[key];
+    }
+  }
+
+  let HeaderSize = 25 - 13 * Total/Max;
 
   ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
 
   ctx.fillRect(Canv.width * 0.02, Canv.height * 0.175, Canv.width * 0.96, 2);
 
-  Scaler = ValuesKeyRep(`Parcel`, Scaler, 3.85, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`ECAPE`, Scaler, 3.25, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`NCAPE`, Scaler, 2.95, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`CAPE`, Scaler, 3, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`3CAPE`, Scaler, 3, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`6CAPE`, Scaler, 3, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`CINH`, Scaler, 2.9, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`LCL`, Scaler, 3, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`LFC`, Scaler, 3, Total, ST, HeaderSize);
-  Scaler = ValuesKeyRep(`EL`, Scaler, 3, Total, ST, HeaderSize);
+  Scaler = ValuesKeyRep(`Parcel`, Scaler, 6.5, Total, ST, HeaderSize, true, Max);
+  if (PARCEL_INSET_SETTINGS.showPI_ECape) Scaler = ValuesKeyRep(`ECAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_NCAPE) Scaler = ValuesKeyRep(`NCAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_CAPE) Scaler = ValuesKeyRep(`CAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_3CAPE) Scaler = ValuesKeyRep(`3CAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_36CAPE) Scaler = ValuesKeyRep(`36CAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_6CAPE) Scaler = ValuesKeyRep(`6CAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_SUBDGZCAPE) Scaler = ValuesKeyRep(`0-DGZCAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_DGZCAPE) Scaler = ValuesKeyRep(`DGZCAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_SUBHGZCAPE) Scaler = ValuesKeyRep(`0-HGZCAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_HGZCAPE) Scaler = ValuesKeyRep(`HGZCAPE`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_CINH) Scaler = ValuesKeyRep(`CINH`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_LCL) Scaler = ValuesKeyRep(`LCL`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_LFC) Scaler = ValuesKeyRep(`LFC`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_EL) Scaler = ValuesKeyRep(`EL`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_MPL) Scaler = ValuesKeyRep(`MPL`, Scaler, 3, Total, ST, HeaderSize);
+  if (PARCEL_INSET_SETTINGS.showPI_LI) Scaler = ValuesKeyRep(`LI`, Scaler, 3, Total, ST, HeaderSize);
 }
 
 /** Draws values content.
@@ -3322,6 +3452,25 @@ function ValuesRep(Text, Color, Scale, Scaler, Add, Total, ST, HeaderSize, cs = 
   return Scaler + Add;
 }
 
+const PARCEL_INSET_SETTINGS_SCALE = {
+  showPI_ECape: 3,
+  showPI_NCAPE: 3,
+  showPI_CAPE: 3,
+  showPI_3CAPE: 3,
+  showPI_36CAPE: 3,
+  showPI_6CAPE: 3,
+  showPI_SUBDGZCAPE: 3,
+  showPI_DGZCAPE: 3,
+  showPI_SUBHGZCAPE: 3,
+  showPI_HGZCAPE: 3,
+  showPI_CINH: 3,
+  showPI_LCL: 3,
+  showPI_LFC: 3,
+  showPI_EL: 3,
+  showPI_MPL: 3,
+  showPI_LI: 3,
+}
+
 /** Draws values content.
  * @param {*} type Parameter for DrawValues.
  * @param {*} Values Parameter for DrawValues.
@@ -3331,15 +3480,23 @@ function ValuesRep(Text, Color, Scale, Scaler, Add, Total, ST, HeaderSize, cs = 
 function DrawValues(type, Values, Selected = false) {
   const Canv = $("Values1");
   const ctx = Canv.getContext("2d");
-
-
-
+  
   let Scale = 1;
   let typeR = "Parcel";
 
   let Scaler = 0;
   let ST = 0.01;
-  let Total = 33;
+  let Total = 6.5;
+  let Max = 6.5;
+
+  for (const key of Object.keys(PARCEL_INSET_SETTINGS)) {
+    if (typeof PARCEL_INSET_SETTINGS[key] === 'boolean') {
+      if (PARCEL_INSET_SETTINGS[key]){
+        Total += PARCEL_INSET_SETTINGS_SCALE[key];
+      }
+      Max += PARCEL_INSET_SETTINGS_SCALE[key];
+    }
+  }
 
   if (type == "SB") {
     Scale = 1.2;
@@ -3365,7 +3522,7 @@ function DrawValues(type, Values, Selected = false) {
     ctx.strokeRect(Canv.width * (0.005 + Scaler / 22), Canv.height * (0.165 + 0.2 * (Scale - 1)), 0.99 * Canv.width, 0.2 * Canv.height);
   }
 
-  let HeaderSize = Canv.width / 50;
+  let HeaderSize = 25 - 13 * Total/Max;
   let WhiteColor = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
 
   const heightUnit = useImperialUnits === 2 ? "ft" : "m";
@@ -3374,26 +3531,41 @@ function DrawValues(type, Values, Selected = false) {
   //Parcel Type
   Scaler = ValuesRep(`${typeR}`, WhiteColor, Scale, Scaler, 6.5, Total, ST, HeaderSize, true, true);
   //Ecape
-  Scaler = ValuesRep(`${(Values.ECape.Cape !== "--" ? Math.floor(Values.ECape.Cape) : "--")} `, GetCapeColor(Values.ECape.Cape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_ECape) Scaler = ValuesRep(`${(Values.ECape.Cape !== "--" ? Math.floor(Values.ECape.Cape) : "--")} `, GetCapeColor(Values.ECape.Cape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //NCape
-  Scaler = ValuesRep(`${(Values.NCape !== "--" ? Math.floor(100 * Values.NCape) / 100 : "--")} `, GetCapeColor(Values.NCape * 10000), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_NCAPE) Scaler = ValuesRep(`${(Values.NCape !== "--" ? Math.floor(100 * Values.NCape) / 100 : "--")} `, GetCapeColor(Values.NCape * 10000), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //Cape
-  Scaler = ValuesRep(`${Math.floor(Values.Cape)}`, GetCapeColor(Values.Cape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_CAPE) Scaler = ValuesRep(`${Math.floor(Values.Cape)}`, GetCapeColor(Values.Cape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //3cape
-  Scaler = ValuesRep(`${Math.floor(Values.Cape3)}`, Get3CapeColor(Values.Cape3), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_3CAPE) Scaler = ValuesRep(`${Math.floor(Values.Cape3)}`, Get3CapeColor(Values.Cape3), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //36Cape
+  if (PARCEL_INSET_SETTINGS.showPI_36CAPE) Scaler = ValuesRep(`${Math.floor(Values.Cape36)}`, Get6CapeColor(0.75 * Values.Cape36), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //6Cape
-  Scaler = ValuesRep(`${Math.floor(Values.Cape6)}`, Get6CapeColor(Values.Cape6), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_6CAPE) Scaler = ValuesRep(`${Math.floor(Values.Cape6)}`, Get6CapeColor(Values.Cape6), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //SubDGZCape
+  if (PARCEL_INSET_SETTINGS.showPI_SUBDGZCAPE) Scaler = ValuesRep(`${Math.floor(Values.PreDGZCape)}`, Get6CapeColor(Values.PreDGZCape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //DGZCape
+  if (PARCEL_INSET_SETTINGS.showPI_DGZCAPE) Scaler = ValuesRep(`${Math.floor(Values.DGZCape)}`, Get6CapeColor(Values.DGZCape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //SubHGZCape
+  if (PARCEL_INSET_SETTINGS.showPI_SUBHGZCAPE) Scaler = ValuesRep(`${Math.floor(Values.PreHGZCape)}`, Get6CapeColor(Values.PreHGZCape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //HGZCape
+  if (PARCEL_INSET_SETTINGS.showPI_HGZCAPE) Scaler = ValuesRep(`${Math.floor(Values.HGZCape)}`, Get6CapeColor(Values.HGZCape), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //CINH
-  Scaler = ValuesRep(`${Math.floor(Values.CINH)}`, GetCinColor(Values.CINH), Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_CINH) Scaler = ValuesRep(`${Math.floor(Values.CINH)}`, GetCinColor(Values.CINH), Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //LCL
   const lclValue = Values.LCL === -9999 ? "--" : Math.floor(useImperialUnits === 2 ? MToFt(Values.LCL) : Values.LCL);
-  Scaler = ValuesRep(`${lclValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_LCL) Scaler = ValuesRep(`${lclValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //LFC
   const lfcValue = Values.LFC === -9999 ? "--" : Math.floor(useImperialUnits === 2 ? MToFt(Values.LFC) : Values.LFC);
-  Scaler = ValuesRep(`${lfcValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_LFC) Scaler = ValuesRep(`${lfcValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
   //EL
   const elValue = Values.EL === -9999 ? "--" : Math.floor(useImperialUnits === 2 ? MToFt(Values.EL) : Values.EL);
-  Scaler = ValuesRep(`${elValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  if (PARCEL_INSET_SETTINGS.showPI_EL) Scaler = ValuesRep(`${elValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //MPL
+  const mplValue = Values.MPL < 0 ? "--" : Math.floor(useImperialUnits === 2 ? MToFt(Values.MPL) : Values.MPL);
+  if (PARCEL_INSET_SETTINGS.showPI_MPL) Scaler = ValuesRep(`${mplValue}${heightUnit}`, WhiteColor, Scale, Scaler, 3, Total, ST, HeaderSize, true);
+  //LI
+  if (PARCEL_INSET_SETTINGS.showPI_LI) Scaler = ValuesRep(`${(Values.LI !== "--" ? Math.floor(10 * Values.LI) / 10 : "--")}`, GetCapeColor(Math.floor(-650 * Values.LI)), Scale, Scaler, 3, Total, ST, HeaderSize, true);
 }
 
 var HodographCenter = [50, 50]
@@ -3421,16 +3593,67 @@ function PBL_Top(Sounding){
   let Sfc = GetLayerByPres(Sounding, "SFC");
   let sfc_vtta = theta(Sfc.P, virtemp(Sfc.P, Sfc.T, Sfc.D), 1000)
 
-  for (let i = Sfc.P-5; i > (Sfc.P - 300); i-=5){
-    let lyr = GetLayerByPres(Sounding, i);
-    let lyr_vtta = theta(lyr.P, virtemp(lyr.P, lyr.T, lyr.D), 1000)
+  // As SHARPpy params.pbl_top: the first raw sounding level (not an interpolated 5 mb grid)
+  // whose virtual potential temperature exceeds the surface value by 0.5 K. Unlike SHARPpy,
+  // which falls back to the top level, no such level returns false (no marker).
+  for (const lvl of Sounding.Slice) {
+    const P = lvl[0], T = lvl[2], D = lvl[3];
+    if (!(P < Sfc.P) || !Number.isFinite(T) || !qc(T)) continue;
+    let lyr_vtta = theta(P, virtemp(P, T, D), 1000)
 
     if (sfc_vtta + .5 < lyr_vtta){
-      return Math.round(i);
+      return P;
     }
   }
 
   return false;
+}
+
+/** Finds the steepest 2 km deep layer between 2 and 6 km AGL (SHARPpy params.max_lapse_rate:
+ * layers every 250 m, 2-4 km up to 4-6 km AGL). The first layer wins a tie.
+ * @param {*} Sounding Sounding data (Sounding.Sounding).
+ * @returns {{lapse: number, bottom: number, top: number}|null} Lapse rate and layer bounds in
+ *   metres AGL, or null when no layer has a lapse rate (heights missing or ending below 4 km).
+ */
+function MaxLapseLayer(Sounding) {
+  let best = null;
+  for (let i = 2000; i <= 4000; i += 250) {
+    const lr = LapseRateHght(Sounding, i, i + 2000, LapseType, 100);
+    if (typeof lr === "number" && Number.isFinite(lr) && (!best || lr > best.lapse)) {
+      best = { lapse: lr, bottom: i, top: i + 2000 };
+    }
+  }
+  return best;
+}
+
+/** Marks the Max 2-6 km lapse-rate layer on the left of the skew-T, in the same column and
+ * style as the PBL marker (bar over the layer, ticks at both ends, label above), in orange.
+ * Nothing is drawn when the layer is missing or its heights are not in the data.
+ * @param {*} Sounding Sounding data (Sounding.Sounding).
+ * @returns {void} No value.
+ */
+function DrawMaxLapseRateLayer(Sounding) {
+  const layer = MaxLapseLayer(Sounding);
+  if (!layer) return;
+  const bot = GetLayerByHght(Sounding, layer.bottom);
+  const top = GetLayerByHght(Sounding, layer.top);
+  if (!bot || !top || bot.OutOfRange || top.OutOfRange || !(bot.P > 0) || !(top.P > 0)) return;
+
+  const Canv = $("skewT");
+  const ctx = Canv.getContext("2d");
+  const tick = 2 + 0.005 * Canv.height;
+  const Y0 = PressuretoSkew(bot.P);
+  const Y1 = PressuretoSkew(top.P);
+
+  ctx.save();
+  ctx.fillStyle = cff("rgb(255, 140, 0)", "rgb(140, 70, 0)");
+  ctx.font = `normal 550 ${Canv.width / 50}px ${globalFont}`;
+  ctx.textAlign = "center";
+  ctx.fillRect(0.18 * Canv.width - 2, Y1 * Canv.height, 4, (Y0 - Y1) * Canv.height);
+  ctx.fillRect(0.17 * Canv.width, Y0 * Canv.height, 0.02 * Canv.width, tick);
+  ctx.fillRect(0.17 * Canv.width, Y1 * Canv.height - tick, 0.02 * Canv.width, tick);
+  ctx.fillText(`Max LR`, Canv.width * 0.16, (Y1 - 0.02) * Canv.height);
+  ctx.restore();
 }
 
 /** Draws inflow content.
@@ -3535,8 +3758,8 @@ function StormMotionBox(Sounding){
   const Canv2 = $("Values2");
   const ctx2 = Canv2.getContext("2d");
 
-  Canv2.width = 500;//Canv.style.width;
-  Canv2.height = 275;
+  Canv2.width = CANVAS_SIZE.Values2Storm.w;
+  Canv2.height = CANVAS_SIZE.Values2Storm.h;
 
   ctx2.fillStyle = cff("rgba(0,0,0,1)", "rgba(255,255,255,1)");
   ctx2.fillRect(0, 0, 1000, 1000)
@@ -3587,8 +3810,8 @@ function StormMotionBox(Sounding){
     ["Nixon Deviant Left", ConvertCartToPolarRealRnd(BRM.DTML)]
   ];
 
-  MotionRows[3][1].WD = 180 - MotionRows[3][1].WD + 360;
-  MotionRows[3][1].WD %= 360;
+  // GetBM vectors are in the chart frame (u, -v), which ConvertCartToPolarRealRnd already
+  // converts correctly, so Corfidi upshear needs no extra flip (only CUMot, stored as u, v, does).
   let XP = 0;
   let XR = 333;
 
@@ -3630,8 +3853,8 @@ function GetLapseBox(Sounding) {
   const Canv = $("Values2");
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 1200 * .25;//Canv.style.width;
-  Canv.height = 1200 * .25 * 86.425/128.088;
+  Canv.width = CANVAS_SIZE.Values2.w;
+  Canv.height = CANVAS_SIZE.Values2.h;
 
   ctx.fillStyle = cff('rgba(0,0,0,1)', 'rgba(255,255,255,1)');
   ctx.fillRect(0,0,1200,1200);
@@ -3643,18 +3866,23 @@ function GetLapseBox(Sounding) {
 
   let StartSlice = GetLayerByPres(Sounding, "SFC");
   const sh = StartSlice.H;
+  // LapseRateHght takes heights in metres AGL (GetLayerByHght adds the surface height once),
+  // and LiftParcel's LCL/LFC/EL are already metres AGL, so no surface/start height is added here.
+  // A level at exactly 0 m AGL (an LCL/LFC at the surface for a saturated, surface-buoyant
+  // parcel) is valid; only a missing level is null.
+  const aglLevel = (v) => (Number.isFinite(v) && v !== -9999 && v >= 0) ? v : null;
+  const lclH = aglLevel(DP.LCL);
+  const lfcH = aglLevel(DP.LFC);
 
-  let LLLR = LapseRateHght(Sounding, "SFC", 3000 + sh, LapseType, 100);
-  let LSLR = LapseRateHght(Sounding, "SFC", ((DP.Start != undefined && DP.Start.H || 0) + DP.LCL+ sh) || 1000, LapseType, 100);
-  let LFCLR = LapseRateHght(Sounding, "SFC", ((DP.Start != undefined && DP.Start.H || 0) + DP.LFC+ sh) || 1000, LapseType, 100);
-  let MLLR = LapseRateHght(Sounding, 3000+ sh, 6000 + sh, LapseType, 100);
+  let LLLR = LapseRateHght(Sounding, "SFC", 3000, LapseType, 100);
+  // A zero-depth Sfc-LCL/Sfc-LFC layer has no lapse rate (LapseRateHght gives "--").
+  let LSLR = lclH !== null ? LapseRateHght(Sounding, "SFC", lclH, LapseType, 100) : "--";
+  let LFCLR = lfcH !== null ? LapseRateHght(Sounding, "SFC", lfcH, LapseType, 100) : "--";
+  let MLLR = LapseRateHght(Sounding, 3000, 6000, LapseType, 100);
   let MMR = LapseRatePres(Sounding, 700, 500, LapseType, 100);
   let LMR = LapseRatePres(Sounding, 850, 500, LapseType, 100);
-  let MaxLR = 0;
-
-  for (let i = 2000; i < 5000; i+=250){
-    MaxLR = Math.max(MaxLR, LapseRateHght(Sounding, i+ sh, i + 1000 + sh, LapseType, 100)) 
-  }
+  const maxLayer = MaxLapseLayer(Sounding);
+  let MaxLR = maxLayer ? maxLayer.lapse : 0;
   let CL = CustomLapseLayer.Lapse;
 
   let Scale = .75;
@@ -3673,7 +3901,8 @@ function GetLapseBox(Sounding) {
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Max 2-6km ${lapseType}`, Scale, MaxLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `${CustomLapseLayer.Title} ${lapseType}`, Scale, CL, lapseUnit, 1)
   } else if (Presets['WindLapse'] == "Severe" || Presets['WindLapse'] == "Elevated") {
-    let LFCELLR = LapseRateHght(Sounding, ((DP.Start != undefined && DP.Start.H || 0) + DP.LFC+ sh) || 0, ((DP.Start != undefined && DP.Start.H || 0) + DP.EL+ sh) || 3000, LapseType, 100);
+    const elH = aglLevel(DP.EL);
+    let LFCELLR = (lfcH !== null && elH !== null) ? LapseRateHght(Sounding, lfcH, elH, LapseType, 100) : "--";
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Sfc-3km ${lapseType}`, Scale, LLLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,210,210)", "rgb(125,105,105)"), `3km-6km ${lapseType}`, Scale, MLLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,165,165)", "rgb(125,83,83)"), `LFC-EL ${lapseType}`, Scale, LFCELLR, lapseUnit, 1)
@@ -3682,17 +3911,21 @@ function GetLapseBox(Sounding) {
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Max 2-6km ${lapseType}`, Scale, MaxLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `${CustomLapseLayer.Title} ${lapseType}`, Scale, CL, lapseUnit, 1)
   } else if (Presets['WindLapse'] == "Fire") {
-    let SLLLR = LapseRateHght(Sounding, "SFC", 1000+ sh, LapseType, 100);
+    let SLLLR = LapseRateHght(Sounding, "SFC", 1000, LapseType, 100);
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Sfc-1km ${lapseType}`, Scale, SLLLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,210,210)", "rgb(125,105,105)"), `Sfc-3km ${lapseType}`, Scale, LLLR, lapseUnit, 1)
-    Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,165,165)", "rgb(125,83,83)"), `Sfc-LFC ${lapseType}`, Scale, LFCLR == LFCLR ? LFCLR : LSLR, lapseUnit, 1)
+    Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,165,165)", "rgb(125,83,83)"), `Sfc-LFC ${lapseType}`, Scale, LFCLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,120,120)", "rgb(125,60,60)"), `850-500mb ${lapseType}`, Scale, LMR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,65,65)", "rgb(125,32,32)"), `700-500mb ${lapseType}`, Scale, MMR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Max 2-6km ${lapseType}`, Scale, MaxLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `${CustomLapseLayer.Title} ${lapseType}`, Scale, CL, lapseUnit, 1)
   } else if (Presets['WindLapse'] == "Winter") {
-    let DGZLR = LapseRatePres(Sounding, GetLayerByTemp(Sounding, -12).P, GetLayerByTemp(Sounding, -18).P, LapseType, 100);
-    let FRZLR = LapseRateHght(Sounding, "SFC", Math.max(GetLayerByTemp(Sounding, 0).H, 250)+ sh, LapseType, 100);
+    // DGZ = -12 to -17 C, as SHARPpy params.dgz (and the inset/Winter panel).
+    const dgzBotLyr = GetLayerByTemp(Sounding, -12), dgzTopLyr = GetLayerByTemp(Sounding, -17);
+    let DGZLR = (!dgzBotLyr || !dgzTopLyr || dgzBotLyr.OutOfRange || dgzTopLyr.OutOfRange) ? "--" : LapseRatePres(Sounding, dgzBotLyr.P, dgzTopLyr.P, LapseType, 100);
+    const FZLyr = GetLayerByTemp(Sounding, 0);
+    // FZLyr.H is MSL; convert to AGL. No 0 C level in the data (OutOfRange) -> missing.
+    let FRZLR = (!FZLyr || FZLyr.OutOfRange || !qc(FZLyr.H)) ? "--" : LapseRateHght(Sounding, "SFC", Math.max(FZLyr.H - sh, 250), LapseType, 100);
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,255,255)", "rgb(0,0,0)"), `Sfc-3km ${lapseType}`, Scale, LLLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,210,210)", "rgb(125,105,105)"), `3km-6km ${lapseType}`, Scale, MLLR, lapseUnit, 1)
     Scale = LapseBoxStep(ctx, Canv, cff("rgb(255,165,165)", "rgb(125,83,83)"), `DGZ ${lapseType}`, Scale, DGZLR, lapseUnit, 1)
@@ -3801,8 +4034,9 @@ function DrawWindParams(Sounding, WindParams) {
   const Canv = $("Values5");
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 540;
-  Canv.height = 540 * 174.462/253.063;
+  const windSize = canvasSize("Values5");
+  Canv.width = windSize.w;
+  Canv.height = windSize.h;
 
   ctx.fillStyle = cff("rgba(0,0,0,1)", "rgba(255,255,255,1)");
   ctx.fillRect(0,0,1000,1000);
@@ -3884,9 +4118,9 @@ function DrawWindParams(Sounding, WindParams) {
     "Cstm": [CustomWindLayer.Title, CustomWindLayer.SHR, CustomWindLayer.SRH, CustomWindLayer.MW, CustomWindLayer.EHI, CustomWindLayer.SWV, CustomWindLayer.SWVPercent, cff("rgba(255,255,255,1)", "rgba(0,0,0,1)"), true],
     "Sfc-MLLFC": ["Sfc-MLLFC", WindParams.BWD0MLLFC, WindParams.SRH0MLLFC, WindParams.MeanWind.M0MLLFC, WindParams.EHI0MLLFC, WindParams.SWV.SWV0MLLFC, WindParams.SWV.SWPercent0MLLFC, cff("rgba(175,175,255,1)", "rgba(75, 75, 125,1)")],
     "Sfc-SBLCL": ["Sfc-SBLCL", WindParams.BWD0SBLCL, WindParams.SRH0SBLCL, WindParams.MeanWind.M0SBLCL, WindParams.EHI0SBLCL, WindParams.SWV.SWV0SBLCL, WindParams.SWV.SWPercent0SBLCL, cff("rgba(150,150,255,1)", "rgba(100,100,125,1)")],
-    "Eff Bot-1km": ["Eff Bot-1km", WindParams.BWDEb01, WindParams.SRHEb01, WindParams.MeanWind.MEb01, WindParams.EHIEb01, WindParams.SWV.SWVb01, WindParams.SWV.SWPercentb01, cff("rgba(255, 225, 225, 1)", "rgba(125, 100,125,1)")],
-    "Eff Bot-3km": ["Eff Bot-3km", WindParams.BWDEb03, WindParams.SRHEb03, WindParams.MeanWind.MEb03, WindParams.EHIEb03, WindParams.SWV.SWVb03, WindParams.SWV.SWPercentb03, cff("rgba(210, 195, 195, 1)", "rgba(105, 90, 90,1)")],
-    "Eff Bot-6km": ["Eff Bot-6km", WindParams.BWDEb06, WindParams.SRHEb06, WindParams.MeanWind.MEb06, WindParams.EHIEb06, WindParams.SWV.SWVb06, WindParams.SWV.SWPercentb06, cff("rgba(175, 150, 150, 1)", "rgba(100, 75, 75,1)")],
+    "Eff Bot-1km": ["Eff Bot-1km", WindParams.BWDEb01, WindParams.SRHEb01, WindParams.MeanWind.MEb01, WindParams.EHIEb01, WindParams.SWV.SWVEb01, WindParams.SWV.SWPercentEb01, cff("rgba(255, 225, 225, 1)", "rgba(125, 100,125,1)")],
+    "Eff Bot-3km": ["Eff Bot-3km", WindParams.BWDEb03, WindParams.SRHEb03, WindParams.MeanWind.MEb03, WindParams.EHIEb03, WindParams.SWV.SWVEb03, WindParams.SWV.SWPercentEb03, cff("rgba(210, 195, 195, 1)", "rgba(105, 90, 90,1)")],
+    "Eff Bot-6km": ["Eff Bot-6km", WindParams.BWDEb06, WindParams.SRHEb06, WindParams.MeanWind.MEb06, WindParams.EHIEb06, WindParams.SWV.SWVEb06, WindParams.SWV.SWPercentEb06, cff("rgba(175, 150, 150, 1)", "rgba(100, 75, 75,1)")],
     "HGZ": ["HGZ", WindParams.BWDHGZ, WindParams.SRHHGZ, WindParams.MeanWind.MHGZ, WindParams.EHIHGZ, WindParams.SWV.SWVHGZ, WindParams.SWV.SWPercentHGZ, cff("rgb(255, 197, 150)", "rgba(125, 105, 85,1)")],
     "Sfc-9km": ["Sfc-9km", WindParams.BWD09, WindParams.SRH09, WindParams.MeanWind.M09, WindParams.EHI09, WindParams.SWV.SWV09, WindParams.SWV.SWPercent09, cff("rgba(200,200,255,1)", "rgba(100,100,125,1)")],
     "Sfc-12km": ["Sfc-12km", WindParams.BWD012, WindParams.SRH012, WindParams.MeanWind.M012, WindParams.EHI012, WindParams.SWV.SWV012, WindParams.SWV.SWPercent012, cff("rgba(175,175,255,1)", "rgba(100, 75, 125,1)")],
@@ -4156,8 +4390,8 @@ function DrawVWPInsets(Sounding){
     const Canv2 = $("Values7");
     const ctx2 = Canv2.getContext("2d");
 
-    Canv2.width = 700;
-    Canv2.height = 200;
+    Canv2.width = CANVAS_SIZE.Values7.w;
+    Canv2.height = CANVAS_SIZE.Values7.h;
     ctx2.fillStyle = cff("rgb(0,0,0)", "rgb(255,255,255)");
     ctx2.fillRect(0, 0, 1000, 1000)
 
@@ -4251,8 +4485,12 @@ function DrawVWPInsets(Sounding){
     const Canv3 = $("Values8");
     const ctx3 = Canv3.getContext("2d");
 
-    Canv3.width = 900;
-    Canv3.height = 700;
+    // Laid out on a 900 x 700 grid; the canvas has its slot's shape (CANVAS_SIZE.Values8), so
+    // the grid is stretched horizontally and text is drawn upright.
+    Canv3.width = CANVAS_SIZE.Values8.w;
+    Canv3.height = CANVAS_SIZE.Values8.h;
+    const sx3 = Canv3.width / 900;
+    ctx3.setTransform(sx3, 0, 0, 1, 0, 0);
 
     let BoundsX = [0, 300];
     let BoundsY = [0, 700];
@@ -4311,9 +4549,9 @@ function DrawVWPInsets(Sounding){
     ctx3.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
     ctx3.textAlign = "center";
     let Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
-    ctx3.fillText(`SR Wind (${spdUnitLbl})`, Pos.x, Pos.y);
-    ctx3.fillText(`v`, Pos.x, Pos.y + 30);
-    ctx3.fillText(`Height (km)`, Pos.x, Pos.y + 60);
+    fillTextUpright(ctx3, `SR Wind (${spdUnitLbl})`, Pos.x, Pos.y, sx3);
+    fillTextUpright(ctx3, `v`, Pos.x, Pos.y + 30, sx3);
+    fillTextUpright(ctx3, `Height (km)`, Pos.x, Pos.y + 60, sx3);
 
     for (let i = 2; i < TopWnd; i += 2) {
       let Pos = GetBoxPos(BoundsX, BoundsY, 0, 100 * (1 - (i / TopWnd)));
@@ -4322,7 +4560,7 @@ function DrawVWPInsets(Sounding){
       ctx3.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
-      ctx3.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx3, `${i}`, Pos.x + 30, Pos.y + 5, sx3);
     }
 
     for (let i = 10; i <= 70; i += 10) {
@@ -4334,7 +4572,7 @@ function DrawVWPInsets(Sounding){
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
       const tickLbl = impSpd ? Math.round(KtsToMph(i)) : i;
-      ctx3.fillText(`${tickLbl}`, Pos.x, Pos2.y - 10);
+      fillTextUpright(ctx3, `${tickLbl}`, Pos.x, Pos2.y - 10, sx3);
     }
     ctx3.setLineDash([]);
 
@@ -4430,7 +4668,7 @@ function DrawVWPInsets(Sounding){
     ctx3.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
     ctx3.textAlign = "center";
     Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
-    ctx3.fillText(`Wind Spd (${spdUnitLbl})`, Pos.x, Pos.y);
+    fillTextUpright(ctx3, `Wind Spd (${spdUnitLbl})`, Pos.x, Pos.y, sx3);
 
     for (let i = 2; i < TopWnd; i += 2) {
       let Pos = GetBoxPos(BoundsX, BoundsY, 0, 100 * (1 - (i / TopWnd)));
@@ -4439,7 +4677,7 @@ function DrawVWPInsets(Sounding){
       ctx3.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
-      ctx3.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx3, `${i}`, Pos.x + 30, Pos.y + 5, sx3);
     }
 
     for (let i = 20; i <= 140; i += 20) {
@@ -4451,7 +4689,7 @@ function DrawVWPInsets(Sounding){
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
       const envTick = impSpd ? Math.round(KtsToMph(i)) : i;
-      ctx3.fillText(`${envTick}`, Pos.x, Pos2.y - 10);
+      fillTextUpright(ctx3, `${envTick}`, Pos.x, Pos2.y - 10, sx3);
     }
 
     //Next Wind Direction
@@ -4485,9 +4723,12 @@ function DrawVWPInsets(Sounding){
         break;
       }
 
+      // ConvertPolartoCart gives the chart frame (u, -v); GetAngleFromVector expects (u, v),
+      // so flip y or veering is drawn as backing (it returned 180 - WD).
       let Wind = ConvertPolartoCart(Slice);
-      let Ang = Math.round(GetAngleFromVector(Wind));
-      let Ang2 = Math.round(GetAngleFromVector(ConvertPolartoCart(SliceBefore)))
+      let WindBefore = ConvertPolartoCart(SliceBefore);
+      let Ang = Math.round(GetAngleFromVector({ x: Wind.x, y: -Wind.y }));
+      let Ang2 = Math.round(GetAngleFromVector({ x: WindBefore.x, y: -WindBefore.y }))
       if (stAng == -9999){
         stAng = Ang;
       }
@@ -4553,8 +4794,10 @@ function DrawVWPInsets(Sounding){
       }
       
 
+      // Same (u, v) frame as the direction trace above (y flipped), so the error bars sit
+      // on the trace instead of at the mirrored 180 - WD angle.
       let Wind = ConvertPolartoCart(Slice);
-      let Ang = Math.round(GetAngleFromVector(Wind));
+      let Ang = Math.round(GetAngleFromVector({ x: Wind.x, y: -Wind.y }));
       const errKtsDir = Sound.W[i].ERR_KTS;
       if (errKtsDir == null || !Number.isFinite(errKtsDir) || errKtsDir <= 0) continue;
       const wsMag = Mag(Wind);
@@ -4624,7 +4867,7 @@ function DrawVWPInsets(Sounding){
     ctx3.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
     ctx3.textAlign = "center";
     Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
-    ctx3.fillText(`Wind Dir (Deg)`, Pos.x, Pos.y);
+    fillTextUpright(ctx3, `Wind Dir (Deg)`, Pos.x, Pos.y, sx3);
 
     for (let i = 2; i < TopWnd; i += 2) {
       let Pos = GetBoxPos(BoundsX, BoundsY, 0, 100 * (1 - (i / TopWnd)));
@@ -4633,7 +4876,7 @@ function DrawVWPInsets(Sounding){
       ctx3.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
-      ctx3.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx3, `${i}`, Pos.x + 30, Pos.y + 5, sx3);
     }
 
     for (let i = 90; i <= 360; i += 90) {
@@ -4644,7 +4887,7 @@ function DrawVWPInsets(Sounding){
       ctx3.fillRect(Pos.x%(BoundsX[1] - BoundsX[0]) + BoundsX[0], Pos2.y - 20, 4, 5);
 
       ctx3.font = `${250 * 0.075}px ${globalFont}`;
-      ctx3.fillText(`${i%360}`, Pos.x%(BoundsX[1] - BoundsX[0]) + BoundsX[0], Pos2.y - 10);
+      fillTextUpright(ctx3, `${i%360}`, Pos.x%(BoundsX[1] - BoundsX[0]) + BoundsX[0], Pos2.y - 10, sx3);
     }
 
     //Next Draw The Vertical Bar for the Barbs
@@ -4681,14 +4924,14 @@ function DrawVWPInsets(Sounding){
 
       let Layer = GetLayerByHght(Sound, Hght);
 
-      if (!Layer.isAbove){
+      if (!Layer.isAbove && !Layer.OutOfRange){
         drawBarbVWP([
           Layer.WS,
           Layer.WD,
           Psv.x,
           (Psv.y + PSL.y * 3)/4
         ], hd, 0); // EDITED: Pass lat
-        ctx3.fillText(`${x}km AGL`, PSL.x, PSL.y);
+        fillTextUpright(ctx3, `${x}km AGL`, PSL.x, PSL.y, sx3);
       }
       
     }
@@ -4704,7 +4947,7 @@ function DrawVWPInsets(Sounding){
     if (HODOGRAPH_DISPLAY_SETTINGS.showHodographMap) {
       drawHodographLocationInset(ctx3, Canv3, Sounding, () => {
         if (VWPActive) DrawVWPInsets(VWPSounding);
-      }, { x: 600, y: 0, width: 300, height: 350 });
+      }, { x: 600 * sx3, y: 0, width: 300 * sx3, height: 350 });
     }
 }
 
@@ -5107,14 +5350,23 @@ function DrawWinterStats(ctx, Canv, Sounding, Info) {
     ctx.fillStyle = cff("rgba(0,0,0,1)", "rgba(255,255,255,1)");
     ctx.fillRect(0, 0, W, H);
 
-    let DGOmega = mean_layer_temp(Sounding, -12, -18, "Omega");
-    let DGPWAT  = mean_layer_temp(Sounding, -12, -18, "PWAT");
-    let DGRH    = mean_layer_temp(Sounding, -12, -18, "RH");
-    let DGMX    = mean_layer_temp(Sounding, -12, -18, "MixRat");
-    let LayerTopH  = Math.max(GetLayerByTemp(Sounding.Sounding, -12).H, GetLayerByTemp(Sounding.Sounding, -18).H);
-    let LayerDepth = Math.abs(GetLayerByTemp(Sounding.Sounding, -12).H - GetLayerByTemp(Sounding.Sounding, -18).H);
+    let DGOmega = mean_layer_temp(Sounding, -12, -17, "Omega");
+    let DGPWAT  = mean_layer_temp(Sounding, -12, -17, "PWAT");
+    let DGRH    = mean_layer_temp(Sounding, -12, -17, "RH");
+    let DGMX    = mean_layer_temp(Sounding, -12, -17, "MixRat");
+    const DGZBot = GetLayerByTemp(Sounding.Sounding, -12);
+    const DGZTop = GetLayerByTemp(Sounding.Sounding, -17);
+    // Missing when either bound is not in the data (OutOfRange, contract C2), or when heights
+    // are missing aloft while temperatures continue (H = -9999): then the depth is missing too.
+    const DGZFound = !DGZBot.OutOfRange && !DGZTop.OutOfRange && qc(DGZBot.H) && qc(DGZTop.H);
+    let LayerTopH  = DGZFound ? Math.max(DGZBot.H, DGZTop.H) : NaN;
+    let LayerDepth = DGZFound ? Math.abs(DGZBot.H - DGZTop.H) : NaN;
+    const fmtH = (v) => (Number.isFinite(v) ? Math.round(v) : "--");
 
-    let OPRH       = DGOmega * DGPWAT * DGRH;
+    // SHARPpy profile.get_precip: OPRH = omega (microbar/s, negative = ascent) * DGZ PW (in) * RH/100.
+    let OPRH       = (Number.isFinite(DGOmega) && Number.isFinite(DGPWAT) && Number.isFinite(DGRH))
+      ? DGOmega * DGPWAT * (DGRH / 100)
+      : NaN;
     let Initphase  = Init_Phase(Sounding);
     let PrecipType = BestGuessPrecip(Sounding);
 
@@ -5127,8 +5379,9 @@ function DrawWinterStats(ctx, Canv, Sounding, Info) {
 
     // --- OPRH ---
     ctx.font = `bold ${fs(0.09)} ${globalFont}`;
-    ctx.fillStyle = OPRH < 0 ? cff("rgba(100,200,255,1)", "rgba(50,100,125,1)") : cff("rgba(255,100,100,1)", "rgba(125,50,50,1)");
-    ctx.fillText(`OPRH = ${OPRH.toFixed(4)}`, cx, H * 0.20);
+    // SHARPpy highlights OPRH < -0.1 (ascent through a moist DGZ).
+    ctx.fillStyle = OPRH < -0.1 ? cff("rgba(255,100,100,1)", "rgba(125,50,50,1)") : cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
+    ctx.fillText(Number.isFinite(OPRH) ? `OPRH = ${OPRH.toFixed(4)}` : `OPRH = N/A`, cx, H * 0.20);
 
     // --- Stats list ---
     const lx    = W * 0.05;
@@ -5140,18 +5393,20 @@ function DrawWinterStats(ctx, Canv, Sounding, Info) {
     // Depth row
     ctx.font = `bold ${fs(0.057)} ${globalFont}`;
     ctx.fillStyle = cff("rgba(230,230,230,1)", "rgba(115, 115, 115,1)");
-    ctx.fillText(`Depth: ${LayerDepth.toFixed(0)}m`, lx, yPos);
+    ctx.fillText(`Depth: ${fmtH(LayerDepth)}m`, lx, yPos);
     ctx.font = `${fs(0.048)} ${globalFont}`;
     ctx.fillStyle = cff("rgba(160,160,160,1)", "rgba(80,80,80,1)");
-    ctx.fillText(`(${Math.round(LayerTopH - LayerDepth)}m – ${Math.round(LayerTopH)}m)`, W * 0.48, yPos);
+    ctx.fillText(`(${fmtH(LayerTopH - LayerDepth)}m – ${fmtH(LayerTopH)}m)`, W * 0.48, yPos);
     yPos += lineH;
 
     ctx.font = `${fs(0.056)} ${globalFont}`;
     ctx.fillStyle = cff("rgba(220,220,220,1)", "rgba(110,110,110,1)");
-    ctx.fillText(`Mean Layer RH: ${DGRH.toFixed(0)}%`, lx, yPos);           yPos += lineH;
-    ctx.fillText(`Mean Layer PWAT: ${DGPWAT.toFixed(3)} in`, lx, yPos);     yPos += lineH;
-    ctx.fillText(`Mean Layer MixRat: ${DGMX.toFixed(2)} g/kg`, lx, yPos);  yPos += lineH;
-    ctx.fillText(`Mean Layer Omega: ${(1000*DGOmega).toFixed(2)} ub/s`, lx, yPos); yPos += lineH;
+    // mean_layer_temp gives "--" (or NaN for RH) when the DGZ is not in the data.
+    const fmtN = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : "--");
+    ctx.fillText(`Mean Layer RH: ${fmtN(DGRH, 0)}%`, lx, yPos);           yPos += lineH;
+    ctx.fillText(`Mean Layer PWAT: ${fmtN(DGPWAT, 3)} in`, lx, yPos);     yPos += lineH;
+    ctx.fillText(`Mean Layer MixRat: ${fmtN(DGMX, 2)} g/kg`, lx, yPos);  yPos += lineH;
+    ctx.fillText(`Mean Layer Omega: ${Number.isFinite(DGOmega) ? `${DGOmega.toFixed(2)} ub/s` : 'N/A'}`, lx, yPos); yPos += lineH;
 
     // --- Separator ---
     ctx.fillStyle = cff("rgba(255,255,255,0.2)", "rgba(0, 0, 0, 0.2)");
@@ -5186,6 +5441,13 @@ function DrawWinterStats(ctx, Canv, Sounding, Info) {
 }
 
 /** Draws tornado climo content.
+ *
+ * Deliberate SharpJS dataset, not SHARPpy's viz/stp.py inset: src/data/climo holds a 1-degree
+ * grid (lat 25-49 N, lon 64-123 W, looked up with Math.round) of the 0th, 5th, ..., 100th
+ * percentiles of STPF, MLCAPE, effective SRH and effective shear (EBWD) in EF0+ and EF2+
+ * tornado soundings, 2003-2024, with per-cell case counts (drawn only with >= 5 cases).
+ * SHARPpy instead shows class-based STPC box plots without a spatial grid, so the numbers
+ * are not comparable with SHARPpy's.
  * @param {*} ctx Parameter for DrawTornadoClimo.
  * @param {*} Canv Parameter for DrawTornadoClimo.
  * @param {*} Sounding Parameter for DrawTornadoClimo.
@@ -5236,11 +5498,22 @@ function DrawTornadoClimo(ctx, Canv, Sounding, Info, Wnd) {
 
             // DrawClimo only calls this once loadTornadoClimo() has resolved.
             const { stpfc, stpfc2, mlcapec, mlcapec2, effsrhc, effsrhc2, effshrc, effshrc2 } = tornadoClimo;
+            // "Effective shear" is the effective bulk wind difference (EBWD: inflow base to half the
+            // MU EL), as in SPC's and SHARPpy's STP climatologies, not the inflow-layer shear ShearE.
+            // No effective inflow layer gives EBWD "--", which counts as 0 kt (SPC convention). An
+            // inflow layer without an MU EL gives a NaN vector: EBWD is undefined (SHARPpy masks it),
+            // so the row shows "--" with no percentile or marker.
+            const effShr = (Wnd.EBWD && typeof Wnd.EBWD === 'object') ? Mag(Wnd.EBWD) : 0;
+            // STPF is NaN when BWD06 or SRH01 is missing, and ESRH is NaN when inflow-layer
+            // winds are missing ("no inflow layer" is false and counts as 0): show "--" with no
+            // percentile or marker, as the Eff. Shear row does.
+            const stpfV = typeof stpf === 'number' ? stpf : NaN;
+            const esrh = Wnd.ESRH === false ? 0 : (typeof Wnd.ESRH === 'number' ? Wnd.ESRH : NaN);
             const Datasets = [
-                [`STP Fixed: ${stpf.toFixed(2)}`,                                     [0,15],   Array.from({length:16},(_,i)=>i),      ClimoSwitch(stpfc2,stpfc),    stpf],
+                [`STP Fixed: ${Number.isFinite(stpfV) ? stpfV.toFixed(2) : '--'}`,          [0,15],   Array.from({length:16},(_,i)=>i),      ClimoSwitch(stpfc2,stpfc),    stpfV],
                 [`MLCape: ${Info.MLParcel.Cape.toFixed(0)} J/kg`,                      [0,6000], Array.from({length:7}, (_,i)=>i*1000), ClimoSwitch(mlcapec2,mlcapec), Info.MLParcel.Cape],
-                [`Eff. SRH: ${Wnd.ESRH==false?0:Wnd.ESRH.toFixed(0)} m²/s²`,         [0,1000], Array.from({length:11},(_,i)=>i*100),  ClimoSwitch(effsrhc2,effsrhc), Wnd.ESRH==false?0:Wnd.ESRH],
-                [`Eff. Shear: ${Wnd.Shear==false?0:Mag(Wnd.ShearE).toFixed(0)} kts`,     [0,70],   Array.from({length:8}, (_,i)=>i*10),   ClimoSwitch(effshrc2,effshrc), Wnd.ShearE==false?0:Mag(Wnd.ShearE)],
+                [`Eff. SRH: ${Number.isFinite(esrh) ? esrh.toFixed(0) : '--'} m²/s²`,         [0,1000], Array.from({length:11},(_,i)=>i*100),  ClimoSwitch(effsrhc2,effsrhc), esrh],
+                [`Eff. Shear: ${Number.isFinite(effShr) ? effShr.toFixed(0) : '--'} kts`,                                [0,70],   Array.from({length:8}, (_,i)=>i*10),   ClimoSwitch(effshrc2,effshrc), effShr],
             ];
 
             Datasets.forEach((P, Idx) => {
@@ -5262,9 +5535,11 @@ function DrawTornadoClimo(ctx, Canv, Sounding, Info, Wnd) {
                 ctx.font = `bold ${fs(0.060)} ${globalFont}`;
                 ctx.fillStyle = cff("rgba(47,255,0,1)","rgba(0,125,0,1)");
                 ctx.textAlign = "right";
-                for (let x = 0; x < P[3][LatB][LonB].length; x++) {
+                // Table entry x is the 5x-th percentile, so a value in (P[x-1], P[x]] lies in 5(x-1)-5x.
+                if (!Number.isFinite(P[4])) Gotten = true; // missing value: no percentile
+                for (let x = 0; !Gotten && x < P[3][LatB][LonB].length; x++) {
                     if (P[4] <= P[3][LatB][LonB][x]) {
-                        ctx.fillText(x === 0 ? `<1st` : `${x*5}-${x*5+5}th`, W * 0.98, labelY);
+                        ctx.fillText(x === 0 ? `<1st` : `${(x-1)*5}-${x*5}th`, W * 0.98, labelY);
                         Gotten = true;
                         break;
                     }
@@ -5300,7 +5575,7 @@ function DrawTornadoClimo(ctx, Canv, Sounding, Info, Wnd) {
                 ctx.fillRect(barX + barW * pct(P0),   barY - 1, 2, 4);
                 ctx.fillRect(barX + barW * pct(P100), barY - 1, 2, 4);
 
-                // --- IQR box (30th–70th) — thin ---
+                // --- 30th-70th percentile box (deliberately not the 25th-75th IQR) — thin ---
                 const boxStart = barX + barW * pct(P30);
                 ctx.fillStyle = cff("rgba(255,0,0,0.75)", "rgba(100, 0, 0, 0.75)");
                 ctx.fillRect(boxStart, barY - 7, barW * (pct(P70) - pct(P30)), 7);
@@ -5317,8 +5592,10 @@ function DrawTornadoClimo(ctx, Canv, Sounding, Info, Wnd) {
                 ctx.fillRect(w2, barY - 3, 2, 7);
 
                 // --- Current value (yellow) ---
-                ctx.fillStyle = cff("rgba(255,234,0,1)", "rgba(125,100,0,1)");
-                ctx.fillRect(barX + barW * pct(P[4]), barY - 8, 3, 10);
+                if (Number.isFinite(P[4])) {
+                    ctx.fillStyle = cff("rgba(255,234,0,1)", "rgba(125,100,0,1)");
+                    ctx.fillRect(barX + barW * pct(P[4]), barY - 8, 3, 10);
+                }
             });
 
         } else {
@@ -5413,8 +5690,12 @@ function DrawBoxes(Sounding, Info, wind) {
   const ctx = Canv.getContext("2d");
   let SSlice = GetLayerByHght(Sounding.Sounding, "SFC");
 
-  Canv.width = 800;//Canv.style.width;
-  Canv.height = 800;
+  // The four boxes are laid out on an 800 x 800 grid; the canvas has its slot's shape
+  // (CANVAS_SIZE.Values4), so the grid is squeezed horizontally and text is drawn upright.
+  Canv.width = CANVAS_SIZE.Values4.w;
+  Canv.height = CANVAS_SIZE.Values4.h;
+  const sx = Canv.width / 800;
+  ctx.setTransform(sx, 0, 0, 1, 0, 0);
 
   let PosX = 0;
   let PosY = 0;
@@ -5472,9 +5753,9 @@ function DrawBoxes(Sounding, Info, wind) {
   ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
   ctx.textAlign = "center";
   let Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
-  ctx.fillText(`SR Wind (kt)`, Pos.x, Pos.y);
-  ctx.fillText(`v`, Pos.x, Pos.y + 30);
-  ctx.fillText(`Height (km)`, Pos.x, Pos.y + 60);
+  fillTextUpright(ctx, `SR Wind (kt)`, Pos.x, Pos.y, sx);
+  fillTextUpright(ctx, `v`, Pos.x, Pos.y + 30, sx);
+  fillTextUpright(ctx, `Height (km)`, Pos.x, Pos.y + 60, sx);
 
   for (let i = 2; i < 16; i += 2) {
     let Pos = GetBoxPos(BoundsX, BoundsY, 0, 100 * (1 - (i / 16)));
@@ -5483,7 +5764,7 @@ function DrawBoxes(Sounding, Info, wind) {
     ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
     ctx.font = `${400 * 0.075}px ${globalFont}`;
-    ctx.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+    fillTextUpright(ctx, `${i}`, Pos.x + 30, Pos.y + 5, sx);
   }
 
   for (let i = 10; i <= 70; i += 10) {
@@ -5516,9 +5797,10 @@ function DrawBoxes(Sounding, Info, wind) {
   ctx.textAlign = "center";
   Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
 
-  ctx.fillText(`Mix Ratio (g/kg)`, Pos.x, Pos.y);
+  fillTextUpright(ctx, `Mix Ratio (g/kg)`, Pos.x, Pos.y, sx);
   ctx.font = `${400 * 0.08}px ${globalFont}`;
-  ctx.fillText(`Eff RH: ${Math.round(EFFRH)}%`, Pos.x, Pos.y + 35);
+  // No effective inflow layer (EFFRH "--") or no RH in it: show it as missing.
+  fillTextUpright(ctx, Number.isFinite(EFFRH) ? `Eff RH: ${Math.round(EFFRH)}%` : `Eff RH: --`, Pos.x, Pos.y + 35, sx);
 
   for (let i = 0.5; i < 3; i += 0.5) {
     let Pos = GetBoxPos(BoundsX, BoundsY, 0, 100 * (1 - (i / 3)));
@@ -5527,7 +5809,7 @@ function DrawBoxes(Sounding, Info, wind) {
     ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
     ctx.font = `${400 * 0.075}px ${globalFont}`;
-    ctx.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+    fillTextUpright(ctx, `${i}`, Pos.x + 30, Pos.y + 5, sx);
   }
 
   for (let i = 5; i < 25; i += 5) {
@@ -5539,7 +5821,7 @@ function DrawBoxes(Sounding, Info, wind) {
 
     //ctx.textAlign = "left";
     ctx.font = `${400 * 0.075}px ${globalFont}`;
-    ctx.fillText(`${i}`, Pos.x, Pos2.y - 25);
+    fillTextUpright(ctx, `${i}`, Pos.x, Pos2.y - 25, sx);
   }
 
   ctx.beginPath();
@@ -5555,7 +5837,7 @@ function DrawBoxes(Sounding, Info, wind) {
     if (Slice.H - SSlice.H > 3000) {
       const prevDw = i > 0 ? Sound.DW[i - 1] : null;
       if ((prevDw && prevDw.H - SSlice.H < 3000) || i === 0) {
-        Slice = GetLayerByHght(Sound, 3000 + SSlice.H);
+        Slice = GetLayerByHght(Sound, 3000); // AGL: GetLayerByHght adds the surface height
         if (!Slice) break;
       } else {
         break;
@@ -5597,7 +5879,7 @@ function DrawBoxes(Sounding, Info, wind) {
     ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
     ctx.font = `${400 * 0.075}px ${globalFont}`;
-    ctx.fillText(`${i}`, Pos.x + 50, Pos.y + 5);
+    fillTextUpright(ctx, `${i}`, Pos.x + 50, Pos.y + 5, sx);
   }
 
   let MinTta = 999;
@@ -5669,7 +5951,7 @@ function DrawBoxes(Sounding, Info, wind) {
 
     //ctx.textAlign = "left";
     ctx.font = `${400 * 0.08}px ${globalFont}`;
-    ctx.fillText(`${i}`, Pos.x, Pos2.y - 25);
+    fillTextUpright(ctx, `${i}`, Pos.x, Pos2.y - 25, sx);
   }
 
   ctx.font = `bold ${400 * 0.08}px ${globalFont}`;
@@ -5677,7 +5959,7 @@ function DrawBoxes(Sounding, Info, wind) {
   ctx.textAlign = "center";
   Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
 
-  ctx.fillText(`Theta E v Pres`, Pos.x, Pos.y);
+  fillTextUpright(ctx, `Theta E v Pres`, Pos.x, Pos.y, sx);
 
   //Last Box
   BoundsX = [400, 800];
@@ -5774,7 +6056,7 @@ function DrawBoxes(Sounding, Info, wind) {
       ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx.font = `${400 * 0.075}px ${globalFont}`;
-      ctx.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx, `${i}`, Pos.x + 30, Pos.y + 5, sx);
     }
 
     BoundsX = [400, 600];
@@ -5787,7 +6069,7 @@ function DrawBoxes(Sounding, Info, wind) {
 
       //ctx.textAlign = "left";
       ctx.font = `${400 * 0.06}px ${globalFont}`;
-      ctx.fillText(`${Math.round(i)}%`, Pos.x, Pos2.y - 25);
+      fillTextUpright(ctx, `${Math.round(i)}%`, Pos.x, Pos2.y - 25, sx);
     }
 
     BoundsX = [600, 800];
@@ -5800,16 +6082,16 @@ function DrawBoxes(Sounding, Info, wind) {
 
       //ctx.textAlign = "left";
       ctx.font = `${400 * 0.06}px ${globalFont}`;
-      ctx.fillText(`${(i/100)}`, Pos.x, Pos2.y - 25);
+      fillTextUpright(ctx, `${(i/100)}`, Pos.x, Pos2.y - 25, sx);
     }
 
     ctx.font = `bold ${400 * 0.08}px ${globalFont}`;
     ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
     ctx.textAlign = "center";
     Pos = GetBoxPos([400, 600], BoundsY, 50, 20);
-    ctx.fillText(`SW%`, Pos.x, Pos.y);
+    fillTextUpright(ctx, `SW%`, Pos.x, Pos.y, sx);
     Pos = GetBoxPos([600, 800], BoundsY, 50, 20);
-    ctx.fillText(`ωₛ`, Pos.x, Pos.y);
+    fillTextUpright(ctx, `ωₛ`, Pos.x, Pos.y, sx);
   } else if (Presets['Vertical'] == "Fire") {
     ctx.beginPath();
     ctx.lineWidth = 5;
@@ -5819,9 +6101,10 @@ function DrawBoxes(Sounding, Info, wind) {
     for (let i = 0; i < Sound.DW.length; i++) {
       let obj = ConvertToInfo(Sound.Slice[i]);
 
-      if (obj.H > 3000) {
+      // Slice heights are MSL; the 0-3 km axis is AGL.
+      if (obj.H - SSlice.H > 3000) {
         const prevSlice = i > 0 ? ConvertToInfo(Sound.Slice[i - 1]) : null;
-        if ((prevSlice && prevSlice.H < 3000) || i === 0) {
+        if ((prevSlice && prevSlice.H - SSlice.H < 3000) || i === 0) {
           obj = GetLayerByHght(Sound, 3000);
           if (!obj) break;
         } else {
@@ -5835,7 +6118,7 @@ function DrawBoxes(Sounding, Info, wind) {
         continue;
       }
 
-      let Pos = GetBoxPos(BoundsX, BoundsY, 100 * TTa / 50, clamp(100 * (1 - obj.H / 3000), 0, 100));
+      let Pos = GetBoxPos(BoundsX, BoundsY, 100 * TTa / 50, clamp(100 * (1 - (obj.H - SSlice.H) / 3000), 0, 100));
 
       if (i == 0) {
         ctx.lineTo(400, Pos.y);
@@ -5862,7 +6145,7 @@ function DrawBoxes(Sounding, Info, wind) {
       ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx.font = `${400 * 0.075}px ${globalFont}`;
-      ctx.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx, `${i}`, Pos.x + 30, Pos.y + 5, sx);
     }
 
     for (let i = 0; i < 50; i += 10) {
@@ -5874,7 +6157,7 @@ function DrawBoxes(Sounding, Info, wind) {
 
       //ctx.textAlign = "left";
       ctx.font = `${400 * 0.075}px ${globalFont}`;
-      ctx.fillText(`${Math.round(i)}`, Pos.x, Pos2.y - 25);
+      fillTextUpright(ctx, `${Math.round(i)}`, Pos.x, Pos2.y - 25, sx);
     }
 
     ctx.font = `bold ${400 * 0.1}px ${globalFont}`;
@@ -5882,8 +6165,13 @@ function DrawBoxes(Sounding, Info, wind) {
     ctx.textAlign = "center";
     Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
 
-    ctx.fillText(`VPD`, Pos.x, Pos.y);
+    fillTextUpright(ctx, `VPD`, Pos.x, Pos.y, sx);
   } else if (Presets['Vertical'] == "Winter") {
+    const ptypeTopHeight = SSlice.H + 3000;
+    const ptypeRelativeHeight = (height) => clamp(100 * (1 - (height - SSlice.H) / 3000), 0, 100);
+    // Temperature axis is -15 to +15 C. Clamp to the box so values colder than -15 C ride the
+    // left edge instead of crossing into the Theta-E box (and warmer than +15 C stay inside).
+    const ptypeX = (tempC) => clamp(100 * (tempC + 15) / 30, 0, 100);
     ctx.fillStyle = "rgba(0, 128, 255, 0.5)";
     ctx.fillRect(400, 400, 400 * 10 / 30, 400)
     ctx.fillStyle = "rgba(231, 95, 255, 0.5)";
@@ -5895,6 +6183,12 @@ function DrawBoxes(Sounding, Info, wind) {
 
     ctx.fillStyle = cff("rgba(255,0,0,0.1)", "rgba(125,0,0,0.1)");
 
+    // Keep both traces inside the PType box (x 400-800, y 400-800).
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(400, 400, 400, 400);
+    ctx.clip();
+
     ctx.beginPath();
     ctx.lineWidth = 4;
     ctx.strokeStyle = cff("rgba(255, 100, 100, 0.7)", "rgba(125, 50, 50, 0.7)");
@@ -5903,9 +6197,9 @@ function DrawBoxes(Sounding, Info, wind) {
     for (let i = 0; i < Sound.DW.length; i++) {
       let obj = ConvertToInfo(Sound.Slice[i]);
 
-      if (obj.H > 3000) {
+      if (obj.H > ptypeTopHeight) {
         const prevSlice = i > 0 ? ConvertToInfo(Sound.Slice[i - 1]) : null;
-        if ((prevSlice && prevSlice.H < 3000) || i === 0) {
+        if ((prevSlice && prevSlice.H < ptypeTopHeight) || i === 0) {
           obj = GetLayerByHght(Sound, 3000);
           if (!obj) break;
         } else {
@@ -5916,7 +6210,7 @@ function DrawBoxes(Sounding, Info, wind) {
         continue;
       }
 
-      let Pos = GetBoxPos(BoundsX, BoundsY, 100 * (obj.T + 15) / 30, clamp(100 * (1 - obj.H / 3000), 0, 100));
+      let Pos = GetBoxPos(BoundsX, BoundsY, ptypeX(obj.T), ptypeRelativeHeight(obj.H));
 
       if (i == 0) {
         ctx.lineTo(400, Pos.y);
@@ -5938,9 +6232,9 @@ function DrawBoxes(Sounding, Info, wind) {
     for (let i = 0; i < Sound.DW.length; i++) {
       let obj = ConvertToInfo(Sound.Slice[i]);
 
-      if (obj.H > 3000) {
+      if (obj.H > ptypeTopHeight) {
         const prevSlice = i > 0 ? ConvertToInfo(Sound.Slice[i - 1]) : null;
-        if ((prevSlice && prevSlice.H < 3000) || i === 0) {
+        if ((prevSlice && prevSlice.H < ptypeTopHeight) || i === 0) {
           obj = GetLayerByHght(Sound, 3000);
           if (!obj) break;
         } else {
@@ -5952,7 +6246,7 @@ function DrawBoxes(Sounding, Info, wind) {
         continue;
       }
 
-      let Pos = GetBoxPos(BoundsX, BoundsY, 100 * (obj.WB + 15) / 30, clamp(100 * (1 - obj.H / 3000),0,100));
+      let Pos = GetBoxPos(BoundsX, BoundsY, ptypeX(obj.WB), ptypeRelativeHeight(obj.H));
 
       if (i == 0) {
         ctx.lineTo(400, Pos.y);
@@ -5964,6 +6258,8 @@ function DrawBoxes(Sounding, Info, wind) {
     ctx.lineTo(400, 800);
     ctx.stroke();
     ctx.fill();
+
+    ctx.restore();
 
     ctx.lineWidth = 3;
     ctx.strokeStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
@@ -5978,7 +6274,7 @@ function DrawBoxes(Sounding, Info, wind) {
       ctx.fillRect(Pos2.x - 20, Pos.y, 15, 4);
 
       ctx.font = `${400 * 0.075}px ${globalFont}`;
-      ctx.fillText(`${i}`, Pos.x + 30, Pos.y + 5);
+      fillTextUpright(ctx, `${i}`, Pos.x + 30, Pos.y + 5, sx);
     }
 
     for (let i = 15; i < -15; i += 5) {
@@ -5990,15 +6286,23 @@ function DrawBoxes(Sounding, Info, wind) {
 
       //ctx.textAlign = "left";
       ctx.font = `${400 * 0.075}px ${globalFont}`;
-      ctx.fillText(`${Math.round(i)}`, Pos.x, Pos2.y - 25);
+      fillTextUpright(ctx, `${Math.round(i)}`, Pos.x, Pos2.y - 25, sx);
     }
 
+    // Title starts at the left side of the box, after the height tick labels, and shrinks to fit
+    // the box so it never runs into the Theta-E box to the left or past the right edge.
+    const ptypeTitle = `PType Estimation`;
+    const titleLeft = 400 + 60;
+    const titleRoom = 800 - 10 - titleLeft;
     ctx.font = `bold ${400 * 0.1}px ${globalFont}`;
+    const titleWidth = ctx.measureText(ptypeTitle).width;
+    if (titleWidth > titleRoom) ctx.font = `bold ${400 * 0.1 * titleRoom / titleWidth}px ${globalFont}`;
     ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
-    ctx.textAlign = "center";
-    Pos = GetBoxPos(BoundsX, BoundsY, 50, 20);
+    ctx.textAlign = "left";
+    Pos = GetBoxPos(BoundsX, BoundsY, 0, 20);
 
-    ctx.fillText(`PType Estimation`, Pos.x, Pos.y);
+    fillTextUpright(ctx, ptypeTitle, titleLeft, Pos.y, sx);
+    ctx.textAlign = "center";
   }
 
 
@@ -6387,6 +6691,25 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
 
   let Sound = Sounding.Sounding;
 
+  const drawGrowthZone = (topTemp, bottomTemp, color, enabled) => {
+    if (!enabled) return;
+    const top = GetLayerByTemp(Sound, topTemp);
+    const bottom = GetLayerByTemp(Sound, bottomTemp);
+    if (!top || !bottom) return;
+    const topY = pres_to_pix(top.P);
+    const bottomY = pres_to_pix(bottom.P);
+    const bandTop = Math.min(topY, bottomY);
+    const bandHeight = Math.abs(bottomY - topY);
+    ctx.fillStyle = colorWithAlpha(color, 0.5);
+    ctx.fillRect(0, bandTop, Canv.width, bandHeight);
+    ctx.fillStyle = color;
+    ctx.fillRect(0, topY - 1, Canv.width, 2);
+    ctx.fillRect(0, bottomY - 1, Canv.width, 2);
+  };
+
+  drawGrowthZone(-30, -10, SKEWT_DISPLAY_SETTINGS.hgzHighlightColor, SKEWT_DISPLAY_SETTINGS.showSkewTHGZHighlight);
+  drawGrowthZone(-17, -12, SKEWT_DISPLAY_SETTINGS.dgzHighlightColor, SKEWT_DISPLAY_SETTINGS.showSkewTDGZHighlight);
+
   let StartSlice = GetLayerByPres(Sound, "SFC");
   let EndSlice = GetLayerByPres(Sound, "Last");
 
@@ -6607,8 +6930,8 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
       if (EndSlice.H < height) return;
       let GetPresLayer = GetLayerByHght(Sound, height);
 
-      if (GetPresLayer != null) {
-        let Loc = pres_to_pix(GetPresLayer.P, Sound.DW[0].P);
+      if (GetPresLayer != null && GetPresLayer !== false && !GetPresLayer.OutOfRange) {
+        let Loc = pres_to_pix(GetPresLayer.P);
 
         ctx.fillStyle = dropsondeMode ? "rgba(255, 107, 90, 0.9)" : cff("rgba(255,10,10,1)", "rgba(50, 5, 5, 1)");
         const labelX = dropsondeMode ? 0.135 * Canv.width : 0.13 * Canv.width;
@@ -6669,7 +6992,7 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
       }
     }
 
-    const omgDgzTop = GetLayerByTemp(Sound, -18);
+    const omgDgzTop = GetLayerByTemp(Sound, -17);
     const omgDgzBottom = GetLayerByTemp(Sound, -12);
     if (omgDgzTop && omgDgzBottom) {
       const y_top = pres_to_pix(omgDgzTop.P);
@@ -6685,11 +7008,12 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
       SKEWT_DISPLAY_SETTINGS.showSkewTInflowLayer,
       SKEWT_DISPLAY_SETTINGS.showSkewTPBL,
     );
+    if (SKEWT_DISPLAY_SETTINGS.showSkewTMaxLapseRate) DrawMaxLapseRateLayer(Sounding.Sounding);
   }
 
   ctx.font = `bold ${Canv.width / 40}px ${globalFont}`;
 
-  if (!dropsondeMode && (!comparisonSoundings || comparisonSoundings.length === 0)) {
+  if (!dropsondeMode && (!comparisonSoundings || comparisonSoundings.length === 0) && qc(StartSlice.WB)) {
     ctx.fillStyle = cff(`rgba(0,200,200,1)`, `rgba(0,75,75,1)`);
     let ddx = (GetSkewRatio(StartSlice.WB) + LevelToSkewNum(StartSlice.P)) * Canv.width;
     let ddy = pres_to_pix(StartSlice.P) + 0.025 * Canv.height;
@@ -6708,8 +7032,11 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
   ctx.fillStyle = cff(`rgba(0,255,0,1)`, `rgba(0,125,0,1)`);
   ddx = (GetSkewRatio(StartSlice.D) + LevelToSkewNum(StartSlice.P)) * Canv.width;
   ddy = pres_to_pix(StartSlice.P) + 0.025 * Canv.height;
-  const dLabel = Math.round(useImperialUnits === 1 ? StartSlice.D : CToF(StartSlice.D));
-  ctx.fillText(`${dLabel}`, ddx, ddy);
+  // No surface dew point (no dew points at all): no label rather than -17966.
+  if (qc(StartSlice.D)) {
+    const dLabel = Math.round(useImperialUnits === 1 ? StartSlice.D : CToF(StartSlice.D));
+    ctx.fillText(`${dLabel}`, ddx, ddy);
+  }
 
   if (dropsondeMode) {
     const mslpMb = resolveDropsondeMslpMb(Sounding, StartSlice);
@@ -6730,26 +7057,16 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
   //LFC, LCL, EL
   let LCL = false; let LFC = false; let EL = false; let MPL = false;
   try {
-    if (DisplayParcel.LCL == -9999) {
-      LCL = false;
-    } else {
-      LCL = GetLayerByHght(Sound, DisplayParcel.LCL + DisplayParcel.Start.H, false);
-    }
-    if (DisplayParcel.LFC == -9999) {
-      LFC = false;
-    } else {
-      LFC = GetLayerByHght(Sound, DisplayParcel.LFC + DisplayParcel.Start.H, false);
-    }
-    if (DisplayParcel.EL == -9999) {
-      EL = false;
-    } else {
-      EL = GetLayerByHght(Sound, DisplayParcel.EL + DisplayParcel.Start.H, false);
-    }
-    if (DisplayParcel.MPL == -9999) {
-      MPL = false;
-    } else {
-      MPL = GetLayerByHght(Sound, DisplayParcel.MPL + DisplayParcel.Start.H, false);
-    }
+    const parcelSfcH = GetLayerByPres(Sound, "SFC").H;
+    const parcelLevel = (h) => {
+      if (h == -9999 || !Number.isFinite(h)) return false;
+      const lyr = GetLayerByHght(Sound, h + parcelSfcH, false);
+      return lyr && !lyr.OutOfRange ? lyr : false;
+    };
+    LCL = parcelLevel(DisplayParcel.LCL);
+    LFC = parcelLevel(DisplayParcel.LFC);
+    EL = parcelLevel(DisplayParcel.EL);
+    MPL = parcelLevel(DisplayParcel.MPL);
   } catch (E) {
 
   }
@@ -6759,17 +7076,19 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
 
   let T10 = GetLayerByTemp(Sound, -10);
   let T12 = GetLayerByTemp(Sound, -12);
-  let T18 = GetLayerByTemp(Sound, -18);
+  let T18 = GetLayerByTemp(Sound, -17);
   let T20 = GetLayerByTemp(Sound, -20);
   let T30 = GetLayerByTemp(Sound, -30);
 
   const t10Label = useImperialUnits === 2 ? Math.round(CToF(-10)) : -10;
   const t20Label = useImperialUnits === 2 ? Math.round(CToF(-20)) : -20;
   const t30Label = useImperialUnits === 2 ? Math.round(CToF(-30)) : -30;
-  const fzlHeightVal = FZL && FZL.H ? FZL.H : (FZL = false, undefined);
+  // Levels not bracketed by the data come back OutOfRange: show them as missing.
+  // A level whose height is missing (heights stop below it) is missing as well.
+  const fzlHeightVal = FZL && !FZL.OutOfRange && qc(FZL.H) && FZL.H ? FZL.H : (FZL = false, undefined);
   const fzlHeight = fzlHeightVal === undefined ? "--" : Math.round(useImperialUnits === 2 ? MToFt(fzlHeightVal) : fzlHeightVal);
   
-  const wb0Val = WBZ0 && WBZ0.H ? WBZ0.H : (WBZ0 = false, undefined);
+  const wb0Val = WBZ0 && !WBZ0.OutOfRange && qc(WBZ0.H) && WBZ0.H ? WBZ0.H : (WBZ0 = false, undefined);
   const wb0 = wb0Val === undefined ? "--" : Math.round(useImperialUnits === 2 ? MToFt(wb0Val) : wb0Val);
   
   const heightUnit = useImperialUnits === 2 ? "ft" : "m";
@@ -6778,7 +7097,9 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
 
   ctx.font = `bold ${Canv.width / 60}px ${globalFont}`;
 
-  if (DisplayOnMapCape){
+  const tLevelOk = (lyr) => !!lyr && !lyr.OutOfRange;
+  const onMapCapeLevelsOk = Presets['Vertical'] == 'Winter' ? tLevelOk(T12) && tLevelOk(T18) : tLevelOk(T10) && tLevelOk(T30);
+  if (DisplayOnMapCape && onMapCapeLevelsOk){
     if (Presets['Vertical'] == 'Winter'){
       ctx.fillStyle = cff(`rgba(200,200,200,1)`, `rgba(100,100,100,1)`);
       ddy = pres_to_pix(T12.P);
@@ -6808,19 +7129,19 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
   ctx.font = `bold ${Canv.width / 45}px ${globalFont}`;
   ctx.fillStyle = cff(`rgba(200,0,200,1)`, `rgba(100,0,100,1)`);
   ddy = pres_to_pix(T10.P);
-  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines) {
+  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines && tLevelOk(T10)) {
     ctx.fillRect((0.01 + InitPosTemps) * Canv.width, ddy, 0.05 * Canv.width, 1 + 0.002 * Canv.height);
     ctx.fillText(`${t10Label}`, (0.03 + InitPosTemps) * Canv.width, ddy - 0.005 * Canv.height);
   }
 
   ddy = pres_to_pix(T20.P);
-  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines) {
+  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines && tLevelOk(T20)) {
     ctx.fillRect((0.01 + InitPosTemps) * Canv.width, ddy, 0.05 * Canv.width, 1 + 0.002 * Canv.height);
     ctx.fillText(`${t20Label}`, (0.03 + InitPosTemps) * Canv.width, ddy - 0.005 * Canv.height);
   }
 
   ddy = pres_to_pix(T30.P);
-  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines) {
+  if (SKEWT_DISPLAY_SETTINGS.showSkewTTemperatureLines && tLevelOk(T30)) {
     ctx.fillRect((0.01 + InitPosTemps) * Canv.width, ddy, 0.05 * Canv.width, 1 + 0.002 * Canv.height);
     ctx.fillText(`${t30Label}`, (0.03 + InitPosTemps) * Canv.width, ddy - 0.005 * Canv.height);
   }
@@ -6847,7 +7168,7 @@ function LoadWithParcel(Sounding, DisplayParcel, Info, ghst = false, comparisonS
   }
 
   // --- ADDED: Calculate and Draw DGZ RH on Skew-T ---
-  const dgzTop = GetLayerByTemp(Sound, -18);
+  const dgzTop = GetLayerByTemp(Sound, -17);
   const dgzBottom = GetLayerByTemp(Sound, -12);
 
   if (dgzTop && dgzBottom) {
@@ -7355,7 +7676,7 @@ const onWindowKeyDown = (e) => {
           nSlice.D = Last.D + 2 * (Last.H - nSlice.H) / 1000;
         }
 
-        nSlice.VT = VirtTemp(nSlice, GetLayerByPres(Snding.Sounding, "SFC").P, false, true);
+        nSlice.VT = VirtTemp(nSlice, nSlice.P, false, true);
         nSlice.WB = wetbulb(nSlice.P, nSlice.T, nSlice.D)
 
         Snding.Sounding.TW[nSlice.Pos].T = nSlice.T;
@@ -7768,8 +8089,9 @@ function DrawFront(e, just = false) {
   const Canv = $("hodographOverHang2");
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 800;
-  Canv.height = 800;
+  const hodoSize = canvasSize("hodograph");
+  Canv.width = hodoSize.w;
+  Canv.height = hodoSize.h;
 
   ctx.scale(2, 2);
 
@@ -7863,8 +8185,9 @@ function CursorReadout(e, just = false, n = false) {
 
     if (PosC.x <= Canv.width && PosC.x > 0 && PosC.y <= Canv.height && PosC.y > 0 && !VWPActive) {
       if (!ctx2) return;
-      Canv2.width = 800;
-      Canv2.height = 800;
+      const hodoSize = canvasSize("hodograph");
+      Canv2.width = hodoSize.w;
+      Canv2.height = hodoSize.h;
 
       ctx2.scale(2, 2);
       ctx.clearRect(0, 0, Canv.width, Canv.height);
@@ -7917,7 +8240,8 @@ function CursorReadout(e, just = false, n = false) {
       let WB = Lyr.WB === "--" || Lyr.WB === undefined ? "--" : Math.round(10 * (useImperialUnits === 2 ? CToF(Lyr.WB) : Lyr.WB)) / 10;
       // --- ADDED: Calculate Relative Humidity ---
       let RH = (Lyr.T === "--" || Lyr.D === "--") ? "--" : Math.round(RelHum(Lyr.T, Lyr.D));
-      let Omg = (Lyr.OM === "--" || isNaN(Lyr.OM)) ? "--" : Math.round(Lyr.OM * 10000)/100;
+      // Slice OM is Pa/s with SHARPpy's sign (contract C4); 1 Pa/s = 10 ub/s. -9999 is missing.
+      let Omg = (Lyr.OM === "--" || isNaN(Lyr.OM) || !qc(Lyr.OM)) ? "--" : Math.round(Lyr.OM * 1000)/100;
       Omg = Omg == null ? "--" : Omg;
       let LR = Math.round(100 * LapseRatePres(Snding.Sounding, Prs, Prs - 1, false, 100)) / 100;
       LR = LR == null ? "--" : LR;
@@ -8298,9 +8622,10 @@ function inferred_temp_adv(Sound, dp=-50, lat=35){
     }
     const d_theta = top_wdir - 180.0;
 
-    // Temperature advection (K/s -> K/hr)
+    // Temperature advection (K/s -> K/hr). The geostrophic speed must be in m/s (SHARPpy
+    // converts with utils.KTS2MS); MeanWind returns knots.
     const dz = thght - bhght;
-    const t_adv = multiplier * Math.pow(Cart.WS, 2) * avg_temp * (d_theta / dz);
+    const t_adv = multiplier * Math.pow(KTStoMPS(Cart.WS), 2) * avg_temp * (d_theta / dz);
 
     pressure_bounds[i - 1] = [bottom_pres.P, top_pres.P];
     temp_adv[i - 1] = t_adv * 3600.0;
@@ -8330,13 +8655,25 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
   var SSlice = GetLayerByHght(Sounding.Sounding, "SFC");
   var ESlice = GetLayerByPres(Sounding.Sounding, "Last");
 
-  // Increase canvas width for three wider plots (150px each)
-  Canv.width = 400;
-  Canv.height = 800;
+  // Columns are laid out on a 400 x 800 grid (wind speed 0-100, then two 150 px plots), but
+  // the canvas has the shape of its Screenshot() slot (CANVAS_SIZE.verticalBar), so the grid is
+  // squeezed horizontally with a transform. Text goes through vbText() so the letters scale
+  // the same both ways instead of being squeezed. With the wind-speed column hidden the view
+  // starts at x = 100, so the two remaining plots fill the canvas.
+  Canv.width = CANVAS_SIZE.verticalBar.w;
+  Canv.height = CANVAS_SIZE.verticalBar.h;
+  const vbLeft = noWSBox ? 100 : 0;
+  const sx = Canv.width / (400 - vbLeft);
+  /** Restores the squeezed base transform (grid units → canvas pixels). */
+  const vbBase = () => ctx.setTransform(sx, 0, 0, 1, -vbLeft * sx, 0);
+  /** Draws text at grid position (x, y) (baseline), upright. */
+  const vbText = (text, x, y) => fillTextUpright(ctx, text, x, y, sx);
 
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, Canv.width, Canv.height);
   ctx.fillStyle = cff("rgba(0,0,0,1)", "rgba(255,255,255,1)");
   ctx.fillRect(0, 0, Canv.width, Canv.height);
+  vbBase();
   ctx.save();
   ctx.scale(1, SkewTScale);
   ctx.translate(0, SkewTPosition.y);
@@ -8394,10 +8731,10 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
   // ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
   // ctx.font = "bold 30px Arial"; // Increased font size
   // ctx.textAlign = "center";
-  // ctx.fillText("Wind Spd", 75, 25);
+  // vbText("Wind Spd", 75, 25);
 
   // --- 2. Inferred Temp Adv PLOT [X: 150-300] ---
-  if (Presets['Vertical'] != "Default"){
+  if (Presets['Vertical'] != "Default" && Presets['Vertical'] != "Severe"){
     const linGradRH = ctx.createLinearGradient(0, 0, 0, 800);
     lowestPN = 0; highestPN = 0;
 
@@ -8465,14 +8802,15 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
         }
       }
 
-      TAdVMax = Math.round(clamp(1 + Math.max(...TAdv.temp_adv.map(absoluteValue)), 10, 20));
+      // Levels without an advection value (e.g. heights missing aloft) are NaN: leave them out.
+      TAdVMax = Math.round(clamp(1 + Math.max(0, ...TAdv.temp_adv.filter(Number.isFinite).map(absoluteValue)), 10, 20));
       TAdVMax2 = TAdVMax*2;
 
       ctx.beginPath();
       for (let i = 0; i < TAdv.pressure_bounds.length; i++){
         const PresLvl = TAdv.pressure_bounds[i][0];
         const TAd = TAdv.temp_adv[i];
-        if (TAd === null || PresLvl === null) continue;
+        if (!Number.isFinite(TAd) || !Number.isFinite(PresLvl) || !Number.isFinite(TAdv.pressure_bounds[i][1])) continue;
         const y = pres_to_pix(PresLvl);
         const y2 = pres_to_pix(TAdv.pressure_bounds[i][1]);
         if (lowestPN === 0) { lowestPN = y; ctx.moveTo(175, y); }
@@ -8532,14 +8870,15 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
 
     const TAdvW = fromVwpRedraw ? { temp_adv: null, pressure_bounds: null } : inferred_temp_adv(Sounding, -50, LATDW);
     if (TAdvW && Array.isArray(TAdvW.temp_adv) && Array.isArray(TAdvW.pressure_bounds)) {
-      TAdVMaxW = Math.round(clamp(1 + Math.max(...TAdvW.temp_adv.map(absoluteValue)), 10, 20));
+      // Levels without an advection value (e.g. heights missing aloft) are NaN: leave them out.
+      TAdVMaxW = Math.round(clamp(1 + Math.max(0, ...TAdvW.temp_adv.filter(Number.isFinite).map(absoluteValue)), 10, 20));
       TAdVMax2W = TAdVMaxW * 2;
 
       ctx.beginPath();
       for (let i = 0; i < TAdvW.pressure_bounds.length; i++) {
         const PresLvl = TAdvW.pressure_bounds[i][0];
         const TAd = TAdvW.temp_adv[i];
-        if (TAd === null || PresLvl === null) continue;
+        if (!Number.isFinite(TAd) || !Number.isFinite(PresLvl) || !Number.isFinite(TAdvW.pressure_bounds[i][1])) continue;
         const y = pres_to_pix(PresLvl);
         const y2 = pres_to_pix(TAdvW.pressure_bounds[i][1]);
         if (lowestPN === 0) { lowestPN = y; ctx.moveTo(325, y); }
@@ -8578,12 +8917,72 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
       // store for footer labels
       var _winterTAdVMax = TAdVMaxW;
     }
+  } else if (Presets['Vertical'] === "Severe"){
+    let tPrcl;
+    if (userSelectedParcel == "MU"){
+      tPrcl = LiftParcel(Sounding.Sounding, "MU", 767);
+    } else if (userSelectedParcel == "CU"){
+      tPrcl = LiftParcel(Sounding.Sounding, "CU", 900);
+    } else if (userSelectedParcel == "ML"){
+      tPrcl = LiftParcel(Sounding.Sounding, "ML");
+    } else {
+      tPrcl = LiftParcel(Sounding.Sounding, "SB");
+    }
+    const linGradLR = ctx.createLinearGradient(0, 0, 0, 800);
+    lowestPN = 0; highestPN = 0;
+
+    ctx.beginPath();
+    for (let i = Math.floor(SSlice.P); i > Math.max(100, ESlice.P - 25); i -= 5) {
+      const slice = GetLayerByPres(Sounding.Sounding, i);
+      const firstParcelTemp = tPrcl.Path[Math.floor(SSlice.P)-i];
+      const NS = GetLayerByPres(Sounding.Sounding, i - 25);
+      const scndParcelTemp = tPrcl.Path[Math.floor(SSlice.P)-i + 25];
+      if (!slice || !NS || slice.VT === -9999 || NS.VT == -9999) continue;
+      const lr = -(slice.VT - NS.VT)/(slice.H - NS.H) * 1000
+      const lr_prcl = -(firstParcelTemp - scndParcelTemp)/(slice.H - NS.H) * 1000
+      if (isNaN(lr) || isNaN(lr_prcl) || lr < 0) continue;
+      const y_start = pres_to_pix(slice.P);
+      if (lowestPN == 0) { lowestPN = y_start; ctx.moveTo(250, y_start); }
+      highestPN = y_start;
+      if (slice.P < 100) {
+        linGradLR.addColorStop(0, getTempAdvGradientColor(3 * clamp(lr-lr_prcl, -5, 5)));
+        ctx.lineTo(250 + 75 + (clamp(lr-lr_prcl, -5, 5) / 5) * 75, 0);
+        break;
+      }
+      linGradLR.addColorStop(gradStop(y_start), getTempAdvGradientColor(3 * clamp(lr-lr_prcl, -5, 5)));
+      ctx.lineTo(250 + 75 + (clamp(lr-lr_prcl, -5, 5) / 5) * 75, y_start);
+    }
+    ctx.lineTo(250, highestPN);
+    ctx.closePath();
+    ctx.fillStyle = linGradLR;
+    ctx.fill();
+
+    ctx.beginPath();
+    let firstLRPoint = true;
+    for (let i = Math.floor(SSlice.P); i > Math.max(100, ESlice.P - 25); i -= 5) {
+      const slice = GetLayerByPres(Sounding.Sounding, i);
+      const firstParcelTemp = tPrcl.Path[Math.floor(SSlice.P)-i];
+      const NS = GetLayerByPres(Sounding.Sounding, i - 25);
+      const scndParcelTemp = tPrcl.Path[Math.floor(SSlice.P)-i + 25];
+      if (!slice || !NS || slice.VT === -9999 || NS.VT === -9999) { firstLRPoint = true; continue; }
+      const lr = -(slice.VT - NS.VT)/(slice.H - NS.H) * 1000
+      const lr_prcl = -(firstParcelTemp - scndParcelTemp)/(slice.H - NS.H) * 1000
+      if (isNaN(lr) || isNaN(lr_prcl)) { firstLRPoint = true; continue; }
+      const y = pres_to_pix(slice.P);
+      const x = 250 + 75 + (clamp(lr-lr_prcl, -5, 5) / 5) * 75;
+      if (firstLRPoint) { ctx.moveTo(x, y); firstLRPoint = false; }
+      else { ctx.lineTo(x, y); }
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = cff("rgba(255,255,255,0.5)", "rgba(0,0,0,0.5)");
+    ctx.strokeRect(325, 0, 1, 800);
   } else {
     const linGradLR = ctx.createLinearGradient(0, 0, 0, 800);
     lowestPN = 0; highestPN = 0;
 
     ctx.beginPath();
-    for (let i = SSlice.H; i < (ESlice.H - 1000); i += 250) {
+    for (let i = 0; i < (ESlice.H - SSlice.H - 1000); i += 250) { // i is AGL: GetLayerByHght adds the surface
       const slice = GetLayerByHght(Sounding.Sounding, i);
       const NS = GetLayerByHght(Sounding.Sounding, i + 1000);
       if (!slice || !NS || slice.VT === -9999 || NS.VT == -9999) continue;
@@ -8607,7 +9006,7 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
 
     ctx.beginPath();
     let firstLRPoint = true;
-    for (let i = SSlice.H; i < (ESlice.H - 1000); i += 250) {
+    for (let i = 0; i < (ESlice.H - SSlice.H - 1000); i += 250) { // i is AGL: GetLayerByHght adds the surface
       const slice = GetLayerByHght(Sounding.Sounding, i);
       const NS = GetLayerByHght(Sounding.Sounding, i + 1000);
       if (!slice || !NS || slice.VT === -9999 || NS.VT === -9999) { firstLRPoint = true; continue; }
@@ -8664,7 +9063,7 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
       if (Presets['Vertical'] !== "Winter") {
         ctx.beginPath();
         let firstPointLR = true;
-        for (let i = compS_Slice.H; i < (compE_Slice.H - 1000); i += 250) {
+        for (let i = 0; i < (compE_Slice.H - compS_Slice.H - 1000); i += 250) { // i is AGL
           const slice = GetLayerByHght(compSounding, i);
           const nextSlice = GetLayerByHght(compSounding, i + 1000);
           if (!slice || !nextSlice || slice.VT === -9999 || nextSlice.VT === -9999) { firstPointLR = true; continue; }
@@ -8681,40 +9080,46 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
   }
 
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  vbBase();
   ctx.fillStyle = cff("rgba(255,255,255,1)", "rgba(0,0,0,1)");
   ctx.font = `bold 20px ${globalFont}`;
   ctx.textAlign = "center";
-  ctx.fillText("Wind Spd", 45, 25);
-  ctx.fillText("kts", 45, 45);
+  vbText("Wind Spd", 45, 25);
+  vbText("kts", 45, 45);
 
   ctx.font = `bold 27px ${globalFont}`;
-  if (Presets['Vertical'] !== "Default"){
-    ctx.fillText("RH %", 175, 25);
+  if (Presets['Vertical'] !== "Default" && Presets['Vertical'] !== "Severe"){
+    vbText("RH %", 175, 25);
   } else {
     ctx.font = `bold 25px ${globalFont}`;
-    ctx.fillText("Inferred", 175, 25);
-    ctx.fillText("Temp. Adv.", 175, 48);
+    vbText("Inferred", 175, 25);
+    vbText("Temp. Adv.", 175, 48);
     ctx.font = `900 20px ${globalFont}`;
-    ctx.fillText("K / H", 175, 75);
+    vbText("K / H", 175, 75);
   }
 
   if (Presets['Vertical'] === "Winter") {
     ctx.font = `bold 25px ${globalFont}`;
-    ctx.fillText("Inferred", 325, 25);
-    ctx.fillText("Temp. Adv.", 325, 48);
+    vbText("Inferred", 325, 25);
+    vbText("Temp. Adv.", 325, 48);
     ctx.font = `900 20px ${globalFont}`;
-    ctx.fillText("K / H", 325, 75);
+    vbText("K / H", 325, 75);
+  } else if (Presets['Vertical'] === "Severe") {
+    ctx.font = `bold 25px ${globalFont}`;
+    vbText("Prcl-Env", 325, 25);
+    vbText("LR 25mb", 325, 48);
+    ctx.font = `900 20px ${globalFont}`;
+    vbText("C / km", 325, 75);
   } else {
     ctx.font = `bold 25px ${globalFont}`;
-    ctx.fillText("LR 1km", 325, 25);
+    vbText("LR 1km", 325, 25);
     ctx.font = `900 20px ${globalFont}`;
-    ctx.fillText("C / km", 325, 45);
+    vbText("C / km", 325, 45);
   }
   ctx.restore();
 
   // --- 5. Draw DGZ Lines & Restore ---
-  const dgzTopLayer = GetLayerByTemp(Sounding.Sounding, -18);
+  const dgzTopLayer = GetLayerByTemp(Sounding.Sounding, -17);
   const dgzBottomLayer = GetLayerByTemp(Sounding.Sounding, -12);
   if (dgzTopLayer && dgzBottomLayer) {
     const y_top = pres_to_pix(dgzTopLayer.P);
@@ -8727,54 +9132,55 @@ function drawVerticalBars(Sounding, comparisonSoundings = [], fromVwpRedraw = fa
   ctx.restore();
 
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0); // Reset transform for text
+  vbBase(); // Reset transform for text
   ctx.fillStyle = cff("rgba(255,255,255,0.7)", "rgba(0, 0, 0, 0.7)");
   ctx.font = `900 20px ${globalFont}`;
   const labelY = Canv.height - 8;
 
   ctx.textAlign = "left";
-  ctx.fillText("0", 5, labelY);
+  vbText("0", 5, labelY);
   ctx.textAlign = "right";
-  ctx.fillText("150", 95, labelY);
+  vbText("150", 95, labelY);
 
   if (Presets['Vertical'] !== "Default"){
-    ctx.fillText("100", 245, labelY);
+    vbText("100", 245, labelY);
     ctx.textAlign = "left";
-    ctx.fillText("0", 105, labelY);
+    vbText("0", 105, labelY);
   } else {
-    ctx.fillText(`${TAdVMax}`, 245, labelY);
+    // No inferred temperature advection (no background wind profile, too few levels): "--".
+    const hasAxis = Number.isFinite(TAdVMax);
+    vbText(hasAxis ? `${TAdVMax}` : "--", 245, labelY);
     ctx.textAlign = "center";
-    ctx.fillText(`0`, (105 + 245)/2, labelY);
+    vbText(`0`, (105 + 245)/2, labelY);
     ctx.textAlign = "left";
-    ctx.fillText(`-${TAdVMax}`, 105, labelY);
+    vbText(hasAxis ? `-${TAdVMax}` : "--", 105, labelY);
   }
 
   if (Presets['Vertical'] === "Winter") {
-    ctx.fillText(`${_winterTAdVMax}`, 395, labelY);
+    const hasAxisW = Number.isFinite(_winterTAdVMax);
+    vbText(hasAxisW ? `${_winterTAdVMax}` : "--", 395, labelY);
     ctx.textAlign = "center";
-    ctx.fillText(`0`, (255 + 395) / 2, labelY);
+    vbText(`0`, (255 + 395) / 2, labelY);
     ctx.textAlign = "left";
-    ctx.fillText(`-${_winterTAdVMax}`, 255, labelY);
+    vbText(hasAxisW ? `-${_winterTAdVMax}` : "--", 255, labelY);
+  } else if (Presets['Vertical'] === "Severe") {
+    ctx.textAlign = "right";
+    vbText("5", 395, labelY);
+    ctx.textAlign = "center";
+    vbText("0", 320, labelY);
+    ctx.textAlign = "left";
+    vbText("-5", 255, labelY);
   } else {
     ctx.textAlign = "right";
-    ctx.fillText("10", 395, labelY);
+    vbText("10", 395, labelY);
     ctx.textAlign = "center";
-    ctx.fillText("5", 320, labelY);
+    vbText("5", 320, labelY);
     ctx.textAlign = "left";
-    ctx.fillText("0", 255, labelY);
+    vbText("0", 255, labelY);
   }
   ctx.fontStretch = 'normal';
   ctx.restore();
 
-  if (noWSBox){
-    ctx.drawImage(
-      Canv,      // Use the canvas itself as the source
-      100, 0,      // The source slice (x=150 to 450)
-      300, 800,    // Source dimensions
-      0, 0,        // Destination coordinates
-      400, 800     // Destination dimensions (the stretch)
-    );
-  }
 }
 
 /** Vertical bar panel: full, or without the wind-speed column. Toggles when omitted.
@@ -8902,6 +9308,10 @@ function autoSetPresetsFromSounding(Sounding) {
       Vertical: Presets['Vertical'],
       SidePanel: SidePanelMode,
     };
+
+    if (SidePanelMode == "Tornado" || muCape > 1000){
+      autoPresets['Vertical'] = 'Severe';
+    }
     applyPresetOverrides(Sounding);
 }
 
@@ -8945,7 +9355,7 @@ function setPreset(type, value) {
   UpdatePresets(Presets);
   emit("change");
   if (Snding && Snding.Sounding) {
-    drawVerticalBars(Snding, currentComparisonSoundings);
+    drawVerticalBars(Snding, currentComparisonSoundings, undefined, Info);
     LoadWithWind(Snding, Info, ghost, currentComparisonSoundings);
     LoadWithParcel(Snding, DP, Info, ghost, currentComparisonSoundings);
   }
@@ -8961,8 +9371,9 @@ function DrawSkewTGhost(Sounding, Soundings) {
   if (!Canv) return;
   const ctx = Canv.getContext("2d");
 
-  Canv.width = 800;//Canv.style.width;
-  Canv.height = 800;
+  const skewTSize = canvasSize("skewT");
+  Canv.width = skewTSize.w;
+  Canv.height = skewTSize.h;
   DrawHodograph(Sounding, Soundings);
 }
 
@@ -9055,8 +9466,9 @@ function DrawSkewT(Sounding, resetStart = false, modify = false, modify2 = false
   ctx.fillStyle = "rgba(0,0,0,1)"
   ctx.fillRect(0, 0, 1000, 1000);
 
-  Canv.width = 800;//Canv.style.width;
-  Canv.height = 800;
+  const skewTSize = canvasSize("skewT");
+  Canv.width = skewTSize.w;
+  Canv.height = skewTSize.h;
 
   ctx.scale(SkewTScale, SkewTScale);
   ctx.translate(SkewTPosition.x, SkewTPosition.y);
@@ -9154,11 +9566,8 @@ function DrawSkewT(Sounding, resetStart = false, modify = false, modify2 = false
     ESRH = GetSRH(Sound, EffInflow.Bot, EffInflow.Top, "Pres");
     ESRH = ESRH.SRHP + ESRH.SRHM;
   }
-  let ME = 0;
-
-  if (EffInflow != false) {
-    ME = WindShearFindP(Sound, EffInflow.Bot, EffInflow.Top, true)
-  }
+  // The effective-layer mean wind comes from computeWindParams (MeanWind.ME, the
+  // pressure-weighted layer mean); the endpoint average that used to be computed here was unused.
   let hght0km = GetLayerByHght(Sound, "SFC");
   // let hght05km = GetLayerByHght(Sound, 500);
   // let hght1km = GetLayerByHght(Sound, 1000);
@@ -9175,7 +9584,8 @@ function DrawSkewT(Sounding, resetStart = false, modify = false, modify2 = false
           B: 2000,
           SRH: GetSRH(Sound, hght0km.P, hght2km.P, "Pres"),
           SHR: WindShearFind(Sound, "SFC", 2000),
-          MW: WindShearFind(Sound, "SFC", 2000, true),
+          // Layer mean (SHARPpy winds.mean_wind, 1 mb); WindShearFind(..., true) only averages the two ends.
+          MW: MeanWind(Sound, hght0km.P, hght2km.P, 1),
           EHI: 0,
           SWV: -swv.SWV/swv.LevelHght,
           CWV: -swv.CWV/swv.LevelHght,
@@ -9187,8 +9597,9 @@ function DrawSkewT(Sounding, resetStart = false, modify = false, modify2 = false
       const botLayer = GetLayerByPres(Sound, CustomWindLayer.T) || hght0km;
       const topLayer = GetLayerByPres(Sound, CustomWindLayer.B) || hght2km;
       CustomWindLayer.SRH = GetSRH(Sound, botLayer.P, topLayer.P, "Pres");
-      CustomWindLayer.SHR = WindShearFind(Sound, botLayer.H, topLayer.H);
-      CustomWindLayer.MW = WindShearFind(Sound, botLayer.H, topLayer.H, true);
+      // T/B are pressures; WindShearFind would treat the MSL .H values as AGL.
+      CustomWindLayer.SHR = WindShearFindP(Sound, botLayer.P, topLayer.P);
+      CustomWindLayer.MW = MeanWind(Sound, botLayer.P, topLayer.P, 1);
       CustomWindLayer.EHI = GetParams({ DP, SRHAmn: (CustomWindLayer.SRH.SRHP + CustomWindLayer.SRH.SRHM) }, "EHI")
   }
 
@@ -9537,7 +9948,6 @@ function handleCellKeydown(event) {
     const layerIndex = parseInt(cell.dataset.layer);
     const field = cell.dataset.field;
     let dataLayer = ConvertToInfo(Snding.Sounding.Slice[layerIndex]);
-    const sfcLayer = GetLayerByPres(Snding.Sounding, "SFC");
 
     // Apply constraints and update the cell visually
     if (field === 'T') {
@@ -9574,7 +9984,7 @@ function handleCellKeydown(event) {
       Snding.Sounding.Slice[layerIndex][2] = newValue;
 
       // Recalculate virtual temp and wet bulb
-      dataLayer.VT = VirtTemp(dataLayer, sfcLayer.P, true, true);
+      dataLayer.VT = VirtTemp(dataLayer, dataLayer.P, false, true);
       dataLayer.WB = wetbulb(dataLayer.P, dataLayer.T, dataLayer.D);
 
       Snding.Sounding.Slice[layerIndex][6] = dataLayer.WB;  // Update wetbulb in slice
@@ -9597,7 +10007,7 @@ function handleCellKeydown(event) {
       Snding.Sounding.Slice[layerIndex][3] = newValue;
 
       // Recalculate virtual temp and wet bulb
-      dataLayer.VT = VirtTemp(dataLayer, sfcLayer.P, true, true);
+      dataLayer.VT = VirtTemp(dataLayer, dataLayer.P, false, true);
       dataLayer.WB = wetbulb(dataLayer.P, dataLayer.T, dataLayer.D);
 
       Snding.Sounding.Slice[layerIndex][6] = dataLayer.WB;  // Update wetbulb in slice
@@ -9764,9 +10174,8 @@ function LoadNewShearLyr(Nnn, values = {}) {
     // --- RESET LOGIC (Default 0-6km Bulk Shear) ---
     if (Nnn == "R") {
       let Sfc = GetLayerByHght(Snding.Sounding, "SFC"); // Surface
-      // Find 6km AGL
-      let TargetHeight = Sfc.H + 6000;
-      let TopL = GetLayerByHght(Snding.Sounding, TargetHeight);
+      // Find 6km AGL (GetLayerByHght adds the surface height itself)
+      let TopL = GetLayerByHght(Snding.Sounding, 6000);
       let swv = GetSWV(Snding.Sounding, Sfc.P, TopL.P, "Pres", { x: CSMot.x, y: -CSMot.y });
 
       CustomWindLayer = {
@@ -9774,11 +10183,12 @@ function LoadNewShearLyr(Nnn, values = {}) {
         T: Sfc.P,
         B: TopL.P,
         SRH: GetSRH(Snding.Sounding, Sfc.P, TopL.P, "Pres"),
-        SHR: WindShearFind(Snding.Sounding, Sfc.H, TopL.H),
-        MW: WindShearFind(Snding.Sounding, Sfc.H, TopL.H, true),
+        SHR: WindShearFindP(Snding.Sounding, Sfc.P, TopL.P),
+        MW: MeanWind(Snding.Sounding, Sfc.P, TopL.P, 1),
         EHI: 0,
-        SWV: swv.SWV/swv.LevelHght,
-        CWV: swv.CWV/swv.LevelHght,
+        // "Pres" LevelHght is bottom minus top height (negative): negate as the default layer does
+        SWV: -swv.SWV/swv.LevelHght,
+        CWV: -swv.CWV/swv.LevelHght,
         SWVPercent: swv.SWPercent,
       }
 
@@ -9803,24 +10213,22 @@ function LoadNewShearLyr(Nnn, values = {}) {
       if (isNaN(StartKM)) StartKM = 0;
       if (isNaN(EndKM)) EndKM = 6;
 
-      // 2. Get Surface Height in Meters
-      let SfcH = GetLayerByPres(Snding.Sounding, "SFC").H;
-
-      // Convert KM input to meters AGL, then add Surface Height to get MSL.
-      let StartMetersMSL = SfcH + (StartKM * 1000);
-      let EndMetersMSL = SfcH + (EndKM * 1000);
+      // 2. Convert KM input to meters AGL. GetLayerByHght/GetSWV("Hght") take AGL heights
+      // and add the surface height once themselves.
+      let StartMeters = StartKM * 1000;
+      let EndMeters = EndKM * 1000;
 
       // Find the closest actual data layers
-      let LayerStart = GetLayerByHght(Snding.Sounding, StartMetersMSL);
-      let LayerEnd = GetLayerByHght(Snding.Sounding, EndMetersMSL);
+      let LayerStart = GetLayerByHght(Snding.Sounding, StartMeters || "SFC");
+      let LayerEnd = GetLayerByHght(Snding.Sounding, EndMeters);
 
 
-      if (!LayerStart || !LayerEnd) {
+      if (!LayerStart || !LayerEnd || LayerStart.OutOfRange || LayerEnd.OutOfRange) {
         emit("error", "Could not find data layers for these heights.");
         return;
       }
 
-      let swv = GetSWV(Snding.Sounding, LayerStart.H, LayerEnd.H, "Hght", { x: CSMot.x, y: -CSMot.y });
+      let swv = GetSWV(Snding.Sounding, StartMeters, EndMeters, "Hght", { x: CSMot.x, y: -CSMot.y });
 
       // 5. Create Layer Object with KM Title
       CustomWindLayer = {
@@ -9828,8 +10236,8 @@ function LoadNewShearLyr(Nnn, values = {}) {
         T: LayerStart.P,
         B: LayerEnd.P,
         SRH: GetSRH(Snding.Sounding, LayerStart.P, LayerEnd.P, "Pres"),
-        SHR: WindShearFind(Snding.Sounding, LayerStart.H, LayerEnd.H),
-        MW: WindShearFind(Snding.Sounding, LayerStart.H, LayerEnd.H, true),
+        SHR: WindShearFindP(Snding.Sounding, LayerStart.P, LayerEnd.P),
+        MW: MeanWind(Snding.Sounding, LayerStart.P, LayerEnd.P, 1),
         EHI: 0,
         SWV: swv.SWV/swv.LevelHght,
         CWV: swv.CWV/swv.LevelHght,
@@ -9866,18 +10274,19 @@ function LoadNewShearLyr(Nnn, values = {}) {
       let LayerBot = GetLayerByPres(Snding.Sounding, P_Bottom);
       let LayerTop = GetLayerByPres(Snding.Sounding, P_Top);
 
-      let swv = GetSWV(Snding.Sounding, LayerBot.H, LayerTop.H, "Hght", { x: CSMot.x, y: -CSMot.y });
+      // LayerBot.H/LayerTop.H are MSL, so stay in pressure coordinates throughout.
+      let swv = GetSWV(Snding.Sounding, LayerBot.P, LayerTop.P, "Pres", { x: CSMot.x, y: -CSMot.y });
 
       CustomWindLayer = {
         Title: `C: ${Math.round(LayerBot.P)}mb-${Math.round(LayerTop.P)}mb`,
         T: LayerBot.P,
         B: LayerTop.P,
         SRH: GetSRH(Snding.Sounding, LayerBot.P, LayerTop.P, "Pres"),
-        SHR: WindShearFind(Snding.Sounding, LayerBot.H, LayerTop.H),
-        MW: WindShearFind(Snding.Sounding, LayerBot.H, LayerTop.H, true),
+        SHR: WindShearFindP(Snding.Sounding, LayerBot.P, LayerTop.P),
+        MW: MeanWind(Snding.Sounding, LayerBot.P, LayerTop.P, 1),
         EHI: 0,
-        SWV: swv.SWV/swv.LevelHght,
-        CWV: swv.CWV/swv.LevelHght,
+        SWV: -swv.SWV/swv.LevelHght,
+        CWV: -swv.CWV/swv.LevelHght,
         SWVPercent: swv.SWPercent
       }
 
@@ -9977,16 +10386,13 @@ function LoadNewLapseLyr(Nnn, values = {}) {
 
     // --- RESET LOGIC (Default 0-3km) ---
     if (Nnn == "R") {
-      let Sfc = GetLayerByHght(Snding.Sounding, "SFC");
-      let TargetHeight = Sfc.H + 3000; // 3km AGL
-      let TopL = GetLayerByHght(Snding.Sounding, TargetHeight);
-
+      // T/B are metres AGL: LapseRateHght adds the surface height itself.
       CustomLapseLayer = {
         Title: `C: 0km-3km`,
         Mode: "Hght",
-        T: Sfc.H,
-        B: TopL.H,
-        Lapse: LapseRateHght(Snding.Sounding, Sfc.H, TopL.H, LapseType),
+        T: "SFC",
+        B: 3000,
+        Lapse: LapseRateHght(Snding.Sounding, "SFC", 3000, LapseType),
       }
 
       GetLapseBox(Snding.Sounding);
@@ -10001,18 +10407,16 @@ function LoadNewLapseLyr(Nnn, values = {}) {
       if (isNaN(StartKM)) StartKM = 0;
       if (isNaN(EndKM)) EndKM = 3;
 
-      // Get Surface Height
-      let SfcH = GetLayerByPres(Snding.Sounding, "SFC").H;
+      // Keep the bounds in metres AGL: GetLayerByHght/LapseRateHght add the surface height
+      // once themselves. They are stored AGL so redraws recompute the same layer.
+      let StartMeters = StartKM * 1000 || "SFC";
+      let EndMeters = EndKM * 1000;
 
-      // Convert KM input to Meters AGL, then add Surface Height to get MSL
-      let StartMetersMSL = SfcH + (StartKM * 1000);
-      let EndMetersMSL = SfcH + (EndKM * 1000);
+      // Check that both bounds lie inside the data
+      let LayerStart = GetLayerByHght(Snding.Sounding, StartMeters);
+      let LayerEnd = GetLayerByHght(Snding.Sounding, EndMeters);
 
-      // Find actual layers
-      let LayerStart = GetLayerByHght(Snding.Sounding, StartMetersMSL);
-      let LayerEnd = GetLayerByHght(Snding.Sounding, EndMetersMSL);
-
-      if (!LayerStart || !LayerEnd) {
+      if (!LayerStart || !LayerEnd || LayerStart.OutOfRange || LayerEnd.OutOfRange) {
         emit("error", "Could not find data layers.");
         return;
       }
@@ -10020,9 +10424,9 @@ function LoadNewLapseLyr(Nnn, values = {}) {
       CustomLapseLayer = {
         Title: `C: ${StartKM}km-${EndKM}km`,
         Mode: "Hght",
-        T: LayerStart.H,
-        B: LayerEnd.H,
-        Lapse: LapseRateHght(Snding.Sounding, LayerStart.H, LayerEnd.H, LapseType),
+        T: StartMeters,
+        B: EndMeters,
+        Lapse: LapseRateHght(Snding.Sounding, StartMeters, EndMeters, LapseType),
       }
 
       GetLapseBox(Snding.Sounding);
@@ -10081,7 +10485,9 @@ let customMotionInput = { direction: 0, speed: 10 };
  */
 function customMotionVector() {
   const Angg = ((parseFloat(customMotionInput.direction) % 360) + 360) % 360 || 0;
-  const Spdd = clamp(parseFloat(customMotionInput.speed) || 10, 0, 100);
+  // 0 kt (a stationary storm) is valid; only a non-numeric speed falls back to 10 kt.
+  const spdIn = parseFloat(customMotionInput.speed);
+  const Spdd = clamp(Number.isFinite(spdIn) ? spdIn : 10, 0, 100);
   const v = ConvertPolartoCart({ WD: Angg, WS: Spdd });
   const snap = (n) => (Math.abs(n) < 1e-9 ? 0 : n);
   return { x: snap(v.x), y: snap(-v.y) };
@@ -10508,9 +10914,6 @@ function DownloadSounding() {
  */
 function AverageAll(Files) {
   let TF = [];
-
-
-
   Files.forEach((N) => {
     TF.push(Process(N[1]))//[N[0], Process(N[1])]);
   });
@@ -10536,44 +10939,78 @@ function AverageAll(Files) {
 
   let LowestP = 0;
   let HighestP = 999;
+  let CommonBotP = Infinity;
+  let CommonTopP = 0;
 
   TF.forEach((P) => {
-    LowestP = Math.max(LowestP, GetLayerByPres(P.Sounding, "SFC").P);
-    HighestP = Math.min(HighestP, GetLayerByPres(P.Sounding, "Last").P);
+    const SfcP = GetLayerByPres(P.Sounding, "SFC").P;
+    const TopP = GetLayerByPres(P.Sounding, "Last").P;
+    LowestP = Math.max(LowestP, SfcP);
+    HighestP = Math.min(HighestP, TopP);
+    CommonBotP = Math.min(CommonBotP, SfcP);
+    CommonTopP = Math.max(CommonTopP, TopP);
   });
+
+  // Average only over the layer every member covers, from the highest member surface to the
+  // lowest member top (no 1000 mb cap). Starting at the deepest surface let members join the
+  // mean one by one at their own surfaces, which put spurious steps (a superadiabatic layer)
+  // in the averaged profile. Members that do not overlap at all keep the full range.
+  if (CommonBotP > Math.max(100, CommonTopP)) {
+    LowestP = CommonBotP;
+    HighestP = CommonTopP;
+  }
 
   let Build = [];
 
-  for (let i = Math.min(1000, LowestP - 2); Math.max(100, HighestP) < i; i -= 10) {
+  for (let i = LowestP; Math.max(100, HighestP) < i; i -= 10) {
     let Slice = [0, 0, 0, 0, 0, 0];
     let T = 0;
+    // Winds are averaged as u/v components: averaging WD directly wraps the wrong way
+    // through north (265 and 5 deg gave 135 instead of 315).
+    let U = 0, V = 0, NW = 0;
+    // Heights, temperatures and dewpoints are averaged per field over the members that have
+    // a value (contract C3 leaves an unbracketed value at -9999), as the winds are; adding a
+    // -9999 in gave values like Td -5009 C that passed later checks as valid.
+    let NH = 0, NT = 0, ND = 0;
+    const ok = (v) => Number.isFinite(v) && v !== RMISSD;
     //p,h,t,d,wd,ws
 
     TF.forEach((P) => {
       let R = GetLayerByPres(P.Sounding, "SFC").P;
       let R2 = GetLayerByPres(P.Sounding, "Last").P;
 
-      if (R <= i || i <= R2) {
+      if (R < i || i <= R2) {
         ;
       } else {
         T++;
         let Lyr = GetLayerByPres(P.Sounding, i);
 
         Slice[0] += Lyr.P;
-        Slice[1] += Lyr.H;
-        Slice[2] += Lyr.T;
-        Slice[3] += Lyr.D;
-        Slice[4] += Lyr.WD;
-        Slice[5] += Lyr.WS;
+        if (ok(Lyr.H)) { Slice[1] += Lyr.H; NH++; }
+        if (ok(Lyr.T)) { Slice[2] += Lyr.T; NT++; }
+        if (ok(Lyr.D)) { Slice[3] += Lyr.D; ND++; }
+        if (Number.isFinite(Lyr.WD) && Number.isFinite(Lyr.WS) && Lyr.WD !== RMISSD && Lyr.WS !== RMISSD) {
+          U -= Lyr.WS * Math.sin(degtoRad(Lyr.WD));
+          V -= Lyr.WS * Math.cos(degtoRad(Lyr.WD));
+          NW++;
+        }
       }
     });
 
+    if (T == 0) continue;
     Slice[0] /= T;
-    Slice[1] /= T;
-    Slice[2] /= T;
-    Slice[3] /= T;
-    Slice[4] /= T;
-    Slice[5] /= T;
+    Slice[1] = NH > 0 ? Slice[1] / NH : RMISSD;
+    Slice[2] = NT > 0 ? Slice[2] / NT : RMISSD;
+    Slice[3] = ND > 0 ? Slice[3] / ND : RMISSD;
+    if (NW > 0) {
+      U /= NW;
+      V /= NW;
+      Slice[4] = (Math.atan2(-U, -V) * 180 / Math.PI + 360) % 360;
+      Slice[5] = Math.hypot(U, V);
+    } else {
+      Slice[4] = RMISSD;
+      Slice[5] = RMISSD;
+    }
 
     Build.push(Slice);
   }
@@ -10836,34 +11273,37 @@ function Screenshot(del = true, scale = 1) {
 function Set() {
   const c0 = $("skewTOverHang2");
 
-  c0.width = 800;//Canv.style.width;
-  c0.height = 800;
+  // Overhangs sit on top of the skew-T and hodograph, so they share their sizes.
+  const skewTSize = canvasSize("skewT");
+  const hodoSize = canvasSize("hodograph");
+  c0.width = skewTSize.w;
+  c0.height = skewTSize.h;
 
   const c2 = $("skewTOverHang");
   const ct2 = c2.getContext("2d");
 
-  c2.width = 800;//Canv.style.width;
-  c2.height = 800;
+  c2.width = skewTSize.w;
+  c2.height = skewTSize.h;
   const Canv2 = $("hodographOverHang");
   const ctx2 = Canv2.getContext("2d");
-  Canv2.width = 800;
-  Canv2.height = 800;
+  Canv2.width = hodoSize.w;
+  Canv2.height = hodoSize.h;
 
   ctx2.scale(2, 2);
 
   const Canv3 = $("hodographOverHang2");
   const ctx3 = Canv2.getContext("2d");
 
-  Canv3.width = 800;
-  Canv3.height = 800;
+  Canv3.width = hodoSize.w;
+  Canv3.height = hodoSize.h;
 
   ctx3.scale(2, 2);
 
   const Canv4 = $("hodographOverHang3");
   const ctx4 = Canv2.getContext("2d");
 
-  Canv4.width = 800;
-  Canv4.height = 800;
+  Canv4.width = hodoSize.w;
+  Canv4.height = hodoSize.h;
 
   ctx4.scale(2, 2);
 }
@@ -10997,6 +11437,7 @@ function getState() {
     skewTSkew: UserSkewNumber,
     ...SKEWT_DISPLAY_SETTINGS,
     ...HODOGRAPH_DISPLAY_SETTINGS,
+    ...PARCEL_INSET_SETTINGS,
     hodographNumbers: DisplayHodographNumbers,
     hodographColorTable: HodographColorTable,
     hodographScaleMode: HodographScaleMode,
@@ -11064,6 +11505,12 @@ function applyState(next = {}, { redraw: doRedraw = true } = {}) {
   });
   for (const key of Object.keys(SKEWT_DISPLAY_SETTINGS)) {
     if (typeof next[key] === 'boolean') SKEWT_DISPLAY_SETTINGS[key] = next[key];
+    if (typeof next[key] === 'string' && /^#[0-9a-f]{6}$/i.test(next[key])) {
+      SKEWT_DISPLAY_SETTINGS[key] = next[key].toUpperCase();
+    }
+  }
+  for (const key of Object.keys(PARCEL_INSET_SETTINGS)) {
+    if (typeof next[key] === 'boolean') PARCEL_INSET_SETTINGS[key] = next[key];
   }
   for (const key of [
     'showHodographBunkersMotions',

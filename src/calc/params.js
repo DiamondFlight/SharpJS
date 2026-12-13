@@ -5,8 +5,13 @@
  */
 import {
   LiftParcel, GetDCape, EffInflowCalc, GetLayerByPres, GetLayerByHght, GetLayerByTemp,
-  GetSRH, GetParams, WindShearFindP, ConvertPolartoCart, GetSWV,
+  GetSRH, GetParams, WindShearFindP, ConvertPolartoCart, GetSWV, MeanWind, WindIsMissing,
 } from './skewtCalcs.js';
+
+function LayerMeanWind(Sound, PBot, PTop) {
+  if (PTop < GetLayerByPres(Sound, "Last").P) return { x: NaN, y: NaN };
+  return MeanWind(Sound, PBot, PTop, 1);
+}
 
 /**
  * Surface-based, mixed-layer (lowest 100 mb) and most-unstable parcels, DCAPE and the effective
@@ -53,7 +58,9 @@ export function computeWindParams(Sounding, Info, DP, CSMot, WindParams = { Mean
     E_SWP = swvdat.SWPercent;
     E_SWV = swvdat.SWV/swvdat.LevelHght;
     E_CWV = swvdat.CWV/swvdat.LevelHght;
-    ESRH = GetSRH(Sound, Info.EffInflow.Bot, Info.EffInflow.Top, "Pres");
+    // Pass the motion explicitly: LiftParcel no longer fills the module-global CSMot as a
+    // side effect, so headless callers would otherwise get NaN effective SRH.
+    ESRH = GetSRH(Sound, Info.EffInflow.Bot, Info.EffInflow.Top, "Pres", CSMot);
     ESRH = ESRH.SRHP + ESRH.SRHM;
     EffInfBot = GetLayerByPres(Sound, Info.EffInflow.Bot);
   }
@@ -78,7 +85,7 @@ export function computeWindParams(Sounding, Info, DP, CSMot, WindParams = { Mean
     '500mb': GetLayerByPres(Sound, 500),
     '700mb': GetLayerByPres(Sound, 700),
     '300mb': GetLayerByPres(Sound, 300),
-    'T-18': GetLayerByTemp(Sound, -18),
+    'T-17': GetLayerByTemp(Sound, -17),
     'T-12': GetLayerByTemp(Sound, -12),
     'T-10': GetLayerByTemp(Sound, -10),
     'T-30': GetLayerByTemp(Sound, -30),
@@ -91,43 +98,57 @@ export function computeWindParams(Sounding, Info, DP, CSMot, WindParams = { Mean
   if (Info.EffInflow != false) {
     WindParams['EHIE'] = GetParams({ DP: DP !== null ? DP : Info.SBParcel, SRHAmn: (ESRH) }, "EHI");
     WindParams['ShearE'] = WindShearFindP(Sound, Info.EffInflow.Bot, Info.EffInflow.Top)
-    WindParams['MeanWind']['ME'] = WindShearFindP(Sound, Info.EffInflow.Bot, Info.EffInflow.Top, true)
+    WindParams['MeanWind']['ME'] = LayerMeanWind(Sound, Info.EffInflow.Bot, Info.EffInflow.Top)
   } else {
     WindParams['EHIE'] = "--";
     WindParams['ShearE'] = "--";
     WindParams['MeanWind']['ME'] = "--";
   }
 
-  let ELVal = DP !== null ? DP.EL : Info.SBParcel.EL;
-  let LCLVal = DP !== null ? DP.LCL : Info.SBParcel.LCL;
+  const SfcH = GetLayerByPres(Sound, 'SFC').H;
+  const MUEL = Info.MUParcel.EL;
+  const MULCL = Info.MUParcel.LCL;
 
   if (Info.EffInflow != false) {
     let EBWD = {}
-    if (ELVal == -9999 || ELVal == false){
-      WindParams['EBWD'] = "--";
+    if (MUEL == -9999 || MUEL == false){
+      WindParams['EBWD'] = { x: NaN, y: NaN };
     } else {
-      let LCLSHR = ConvertPolartoCart(GetLayerByPres(Sound, Info.EffInflow.Bot));
-      let ELSHR = ConvertPolartoCart(GetLayerByHght(Sound, (GetLayerByPres(Sound, Info.EffInflow.Bot).H + ELVal)/2, true));
-      let P = {
-        x: -(LCLSHR.x - ELSHR.x),
-        y: -(LCLSHR.y - ELSHR.y),
-      };
-      WindParams['EBWD'] = P;
+      const EffBot = GetLayerByPres(Sound, Info.EffInflow.Bot);
+      const EffBotAGL = EffBot.H - SfcH;
+      const EBWDTop = GetLayerByHght(Sound, SfcH + EffBotAGL + (MUEL - EffBotAGL) / 2, false);
+      if (WindIsMissing(EffBot) || WindIsMissing(EBWDTop) || EBWDTop.isAbove === true) {
+        WindParams['EBWD'] = { x: NaN, y: NaN };
+      } else {
+        let LCLSHR = ConvertPolartoCart(EffBot);
+        let ELSHR = ConvertPolartoCart(EBWDTop);
+        let P = {
+          x: -(LCLSHR.x - ELSHR.x),
+          y: -(LCLSHR.y - ELSHR.y),
+        };
+        WindParams['EBWD'] = P;
+      }
     }
   } else {
     WindParams['EBWD'] = "--";
   }
 
-  if (ELVal == -9999 || ELVal == false){
+  if (MUEL == -9999 || MUEL == false || MULCL == -9999 || MULCL == false){
     WindParams['LCLELSHR'] = "--";
   } else {
-    let LCLSHR = ConvertPolartoCart(GetLayerByHght(Sound, LCLVal, true));
-    let ELSHR = ConvertPolartoCart(GetLayerByHght(Sound, ELVal, true));
-    let P = {
-      x: -(LCLSHR.x - ELSHR.x),
-      y: -(LCLSHR.y - ELSHR.y),
-    };
-    WindParams['LCLELSHR'] = P;
+    const LCLLyr = GetLayerByHght(Sound, SfcH + MULCL, false);
+    const ELLyr = GetLayerByHght(Sound, SfcH + MUEL, false);
+    if (WindIsMissing(LCLLyr) || WindIsMissing(ELLyr) || LCLLyr.isAbove === true || ELLyr.isAbove === true) {
+      WindParams['LCLELSHR'] = "--";
+    } else {
+      let LCLSHR = ConvertPolartoCart(LCLLyr);
+      let ELSHR = ConvertPolartoCart(ELLyr);
+      let P = {
+        x: -(LCLSHR.x - ELSHR.x),
+        y: -(LCLSHR.y - ELSHR.y),
+      };
+      WindParams['LCLELSHR'] = P;
+    }
   }
 
   // Wind Params
@@ -154,27 +175,29 @@ export function computeWindParams(Sounding, Info, DP, CSMot, WindParams = { Mean
     ['0mb500', 'SFC', '500mb'],
     ['0mb700', 'SFC', '700mb'],
 
-    ['DGZ', 'T-12', 'T-18'],
-    ['0T18', 'SFC', 'T-18'],
+    ['DGZ', 'T-12', 'T-17'],
+    ['0T18', 'SFC', 'T-17'],
     ['HGZ', 'T-10', 'T-30'],
   ]) {
-    if (Surfaces[x[1]].isAbove == true || Surfaces[x[2]].isAbove == true){
-      WindParams[`SRH${x[0]}`] = GetSRH(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P, "Pres", CSMot);
-      WindParams[`BWD${x[0]}`] = WindShearFindP(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P);
-      WindParams[`EHI${x[0]}`] = GetParams({ DP: DP !== null ? DP : Info.SBParcel, SRHAmn: (WindParams[`SRH${x[0]}`].SRHP + WindParams[`SRH${x[0]}`].SRHM) }, "EHI")
-      WindParams['MeanWind'][`M${x[0]}`] = WindShearFindP(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P, true);
-      let dataswv = GetSWV(Sound, Surfaces[x[1]].H, Surfaces[x[2]].H, "Hght", { x: CSMot.x, y: -CSMot.y });
-      WindParams['SWV'][`SWV${x[0]}`] = dataswv.SWV/dataswv.LevelHght;
-      WindParams['SWV'][`CWV${x[0]}`] = dataswv.CWV/dataswv.LevelHght;
-      WindParams['SWV'][`SWPercent${x[0]}`] = dataswv.SWPercent; // Need to change to acculumation
+    if (Surfaces[x[1]].isAbove == true || Surfaces[x[2]].isAbove == true ||
+        Surfaces[x[1]].OutOfRange == true || Surfaces[x[2]].OutOfRange == true ||
+        WindIsMissing(Surfaces[x[1]]) || WindIsMissing(Surfaces[x[2]])){
+      WindParams[`SRH${x[0]}`] = { SRHP: NaN, SRHM: NaN };
+      WindParams[`BWD${x[0]}`] = { x: NaN, y: NaN };
+      WindParams[`EHI${x[0]}`] = NaN;
+      WindParams['MeanWind'][`M${x[0]}`] = { x: NaN, y: NaN };
+      WindParams['SWV'][`SWV${x[0]}`] = NaN;
+      WindParams['SWV'][`CWV${x[0]}`] = NaN;
+      WindParams['SWV'][`SWPercent${x[0]}`] = NaN;
     } else {
       WindParams[`SRH${x[0]}`] = GetSRH(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P, "Pres", CSMot);
       WindParams[`BWD${x[0]}`] = WindShearFindP(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P);
       WindParams[`EHI${x[0]}`] = GetParams({ DP: DP !== null ? DP : Info.SBParcel, SRHAmn: (WindParams[`SRH${x[0]}`].SRHP + WindParams[`SRH${x[0]}`].SRHM) }, "EHI")
-      WindParams['MeanWind'][`M${x[0]}`] = WindShearFindP(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P, true);
-      let dataswv = GetSWV(Sound, Surfaces[x[1]].H, Surfaces[x[2]].H, "Hght", { x: CSMot.x, y: -CSMot.y });
-      WindParams['SWV'][`SWV${x[0]}`] = dataswv.SWV/dataswv.LevelHght;
-      WindParams['SWV'][`CWV${x[0]}`] = dataswv.CWV/dataswv.LevelHght;
+      WindParams['MeanWind'][`M${x[0]}`] = LayerMeanWind(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P);
+      // Bound the layer by pressure: Surfaces[].H is MSL, while GetSWV's "Hght" bounds are AGL.
+      let dataswv = GetSWV(Sound, Surfaces[x[1]].P, Surfaces[x[2]].P, "Pres", { x: CSMot.x, y: -CSMot.y });
+      WindParams['SWV'][`SWV${x[0]}`] = dataswv.SWV/Math.abs(dataswv.LevelHght);
+      WindParams['SWV'][`CWV${x[0]}`] = dataswv.CWV/Math.abs(dataswv.LevelHght);
       WindParams['SWV'][`SWPercent${x[0]}`] = dataswv.SWPercent; // Need to change to acculumation
     }
   }

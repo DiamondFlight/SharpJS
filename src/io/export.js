@@ -55,7 +55,8 @@ function mixratiohighprec(p, tdC) {
  * @returns {number} Potential temperature (in K).
  */
 function thetahighprec(p, tC, p0 = 1000) {
-  return (tC + 273.15) * Math.pow(p0 / p, 0.2854);
+  // CM1's Rd/cp (287.04/1005.7), the constants the CM1 import (io/sharppy.js) inverts with.
+  return (tC + 273.15) * Math.pow(p0 / p, 287.04 / 1005.7);
 }
 
 /**

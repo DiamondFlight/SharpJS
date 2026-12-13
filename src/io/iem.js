@@ -70,17 +70,24 @@ export function parseIemRaob(json, index = 0) {
   // First pass fills gaps by interpolation; the second extrapolates moisture aloft.
   const Processed = Process(sharppyText(Title, InfoString));
   InfoString = '';
+  const FilledD = [...(Processed.Sounding.FilledD || [])];
   for (let i = 0; i < Processed.Sounding.Slice.length; i++) {
     const P = Processed.Sounding.Slice[i];
     let DWPTr = P[3];
     if (P[3] <= -100 || P[3] == null) {
       // NOTE: LastMoisture indexes the unfiltered profile (kept as in SharpJS ≤1.61).
-      if (i >= LastMoisture) DWPTr = DewFromTRh(P[2], LastRH);
+      // Levels without a temperature (left missing by Process) keep a missing dewpoint.
+      if (i >= LastMoisture && P[2] != -9999) {
+        DWPTr = DewFromTRh(P[2], LastRH);
+        FilledD.push(P[0]);
+      }
     }
     InfoString += ` ${P[0]},\t${P[1]},\t${P[2]},\t${DWPTr},\t${P[4]},\t${P[5]}\n`;
   }
 
   const sounding = Process(sharppyText(Title, InfoString));
+  sounding.Sounding.FilledT = [...new Set([...(Processed.Sounding.FilledT || []), ...(sounding.Sounding.FilledT || [])])];
+  sounding.Sounding.FilledD = [...new Set([...FilledD, ...(sounding.Sounding.FilledD || [])])];
   sounding.meta = { source: 'raob', station: tD.station, valid: tD.valid };
   return sounding;
 }

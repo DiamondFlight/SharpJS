@@ -3,9 +3,12 @@ import { clamp, qc, RadToDeg, QCCheck, ConvertToRaw, celsiusToKelvin } from '../
 
 //First Lets Define Some Constants
 export const Constants = {
-    sigma: 1.6,
+    // sigma = 1.1 as in ecape-parcel's calc_psi (Peters' ECAPE_FUNCTIONS); deliberate choice.
+    // ecape 0.1.1 uses 1.6, which gives psi (1.6/1.1)^2 = 2.1x smaller and ECAPE ~8-20% higher.
+    // The old unused value 1.6 contradicted calc_psi.
+    sigma: 1.1,
     alpha: 0.8,
-    k2: 0.16,
+    k2: 0.18, // was 0.16; both ecape-parcel and ecape 0.1.1 use 0.18 (updraft_radius and calc_psi)
     L_mix: 120,
     Pr: 1/3,
     g: 9.81, //m^2
@@ -276,7 +279,7 @@ export function rev_linear_interp(input_arr, output_arr, input, debug = false){
     //I got no idea but yeah
     if (input > input_arr[0]){
         return output_arr[0];
-    } else if (input <= input_arr[-1]){
+    } else if (input <= LastItem(input_arr)){
         return LastItem(output_arr)
     } else {
         for (let i = 0; i < input_arr.length-1; i++){
@@ -370,7 +373,7 @@ export function dwp_from_spechum(prs, sh){
  */
 export function vp_from_spechum(prs, sh){
     const nmtor = sh * prs;
-    const dmtor = (1 / Constants.wvgc + sh / Constants.dagc - sh / Constants.wgvc);
+    const dmtor = (1 / Constants.wvgc + sh / Constants.dagc - sh / Constants.wvgc);
     return nmtor / (Constants.dagc * dmtor);
 }
 
@@ -381,13 +384,8 @@ export function vp_from_spechum(prs, sh){
  * @returns {number} IN KELVIN
  */
 export function dwp_from_vaporpres(vp){
-    const e0 = 611;
-    const t0 = 273.15; //in kevin
-    const lhov = 2.5e6; //latent_heat_of_vaporization;
-
-    const vp_nondim = vp;
-    const dpr = 1/t0 - (461.5 / lhov) * Math.log(vp_nondim/e0);
-    return (1 / dpr)
+    const ln = Math.log((vp / 100) / 6.112);
+    return 243.5 * ln / (17.67 - ln) + 273.15;
 }
 
 /** HOW MUCh ice in the air :D
@@ -426,6 +424,10 @@ const r_satCons = {
     vapor_pres_ref: 611.2,// * units("Pa")
     t1: (Constants.c_pv - Constants.c_pi) / Constants.R_v,
     t1a: (Constants.c_pv - Constants.c_pl) / Constants.R_v,
+    // Ice saturation uses the latent heat of sublimation (xls), as Peters' compute_rsat /
+    // ECAPE_FUNCTIONS and MetPy saturation_mixing_ratio(phase='solid') do. This is a deliberate
+    // deviation from ecape-parcel 1.2.2 calc.r_sat, whose ice branch uses L_v_trip (a reference
+    // bug: ice r_sat > liquid). Expect SharpJS ECAPE ~4-7% below ecape-parcel in deep convection.
     t2: (Constants.xls - Constants.T_trip * (Constants.c_pv - Constants.c_pi)) / Constants.R_v,
     //t2: (Constants.L_v_trip - Constants.T_trip * (Constants.c_pv - Constants.c_pi)) / Constants.R_v,
     t2a: (Constants.L_v_trip - Constants.T_trip * (Constants.c_pv - Constants.c_pl)) / Constants.R_v,
@@ -613,10 +615,13 @@ export function calc_sr_wind(pres, uwind, vwind, hght, ifb, ift, CSMot, V){
     // }
     const layerSpeeds = hghtAGL
         .map((height, index) => ({height, index}))
-        .filter(({height}) => height >= ifb && height <= ift)
+        .filter(({height, index}) => height >= ifb && height <= ift
+            && Number.isFinite(u_sr[index]) && Number.isFinite(v_sr[index]))
         .map(({index}) => Math.hypot(u_sr[index], v_sr[index]) / 1.94384);
 
-    return layerSpeeds.reduce((sum, speed) => sum + speed, 0) / layerSpeeds.length;
+    return layerSpeeds.length
+        ? layerSpeeds.reduce((sum, speed) => sum + speed, 0) / layerSpeeds.length
+        : NaN;
 }
 
 /** Parameter defined in eqn. 52, constant for a given equilibrium level, see COMPUTE_ECAPE.m L88 (pitchfork)
@@ -625,14 +630,22 @@ export function calc_sr_wind(pres, uwind, vwind, hght, ifb, ift, CSMot, V){
  * @returns psi
  */
 export function calc_psi(el){
-    var sigma = 1.1;
-    var alpha = 0.8;
-    var l_mix = 120; //m
-    var pr = 1/3;
-    var ksq = 0.18;
+    // Single source of truth: the module Constants (sigma 1.1, alpha 0.8, L_mix 120 m, Pr 1/3, k^2 0.18).
+    var sigma = Constants.sigma;
+    var alpha = Constants.alpha;
+    var l_mix = Constants.L_mix; //m
+    var pr = Constants.Pr;
+    var ksq = Constants.k2;
 
     // return (ksq * Math.pow(alpha, 2) * Math.pow(Math.PI, 2) * l_mix) / (pr * Math.pow(sigma, 2) * el)
     return (ksq * Math.pow(alpha, 2) * Math.pow(Math.PI, 2) * l_mix) / (4 * pr * Math.pow(sigma, 2) * el)
+}
+
+export function ecape_heights_msl(passedInfo, hght, snding){
+    const sfcH = snding ? GetLayerByPres(snding, "SFC").H : hght[0];
+    const lfc_z = (passedInfo.LFC == -9999 || passedInfo.LFC == null) ? sfcH : passedInfo.LFC + sfcH;
+    const el_z = (passedInfo.EL == -9999 || passedInfo.EL == null) ? LastItem(hght) : passedInfo.EL + sfcH;
+    return { lfc_z, el_z };
 }
 
 /**Calculate the entraining CAPE (ECAPE) of a parcel
@@ -650,8 +663,7 @@ export function calc_psi(el){
  * @returns 
  */
 export function calc_ecape_ncape(hght, pres, tmp, spechum, u_wind, v_wind, snding, ifb=0, ift=1000, sm="right", passedInfo){
-    var el_z = passedInfo.EL;
-    var lfc_z = passedInfo.LFC;
+    var { lfc_z, el_z } = ecape_heights_msl(passedInfo, hght, snding);
 
     const {NCAPE, MSE0_star, MSE0_bar} = compute_NCAPE(tmp.map(celsiusToKelvin), pres.map(row => row*100), spechum, hght, snding, 273.15, 253.15, lfc_z, el_z);
     

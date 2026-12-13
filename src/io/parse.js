@@ -12,6 +12,7 @@
  */
 import { Process } from './sharppy.js';
 import { isBufkitText, parseBufkit } from './bufkit.js';
+import { isCodText, parseCod } from './cod.js';
 
 
 export { Process };
@@ -34,6 +35,8 @@ export function parseSounding(text, options = {}) {
   let sounding;
   if (isBufkitText(text)) {
     sounding = parseBufkit(text, options);
+  } else if (isCodText(text)) {
+    sounding = parseCod(text, options);
   } else {
     const looksSupported =
       text.includes('%RAW%') || text.includes('"level"') || !/\p{L}/u.test(text);

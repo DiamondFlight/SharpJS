@@ -474,7 +474,7 @@ function parseTabularFull(buf, offset, radarHeightKm) {
 
         if (isNaN(windDir) || isNaN(windSpd) || isNaN(slantRange) || isNaN(elevAngle)) continue;
 
-        const slantKm = slantRange * 6067.1 / 3281.0;
+        const slantKm = slantRange * 1.852; // nautical miles to km
         const elevRad = elevAngle * Math.PI / 180;
         const altKm = Math.sqrt(
           R_E * R_E + slantKm * slantKm + 2 * R_E * slantKm * Math.sin(elevRad)

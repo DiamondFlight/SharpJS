@@ -24,9 +24,10 @@ import { createTimeSlider, expandBufkitTimeSeries } from './time-slider.js';
 
 /** Settings the chart engine owns (the rest belong to the controls panel). */
 const ENGINE_SETTINGS = [
-  'units', 'skewTSkew', 'showSkewTTemperatureLines',
+  'units', 'skewTSkew', 'showSkewTHGZHighlight', 'hgzHighlightColor',
+  'showSkewTDGZHighlight', 'dgzHighlightColor', 'showSkewTTemperatureLines',
   'showSkewTFZL', 'showSkewTWBZ0', 'showSkewTMixingRatio', 'showSkewTDryAdiabats',
-  'showSkewTMoistAdiabats', 'showSkewTEL', 'showSkewTPBL', 'showSkewTInflowLayer',
+  'showSkewTMoistAdiabats', 'showSkewTEL', 'showSkewTPBL', 'showSkewTMaxLapseRate', 'showSkewTInflowLayer',
   'showSkewTWetBulb', 'showSkewTVirtualTemperature', 'showSkewTECapeParcel',
   'showSkewTDCapeParcel', 'showSkewTLCLLFC', 'showSkewTHeights', 'showSkewTParcelPath',
   'showHodographBunkersMotions', 'showHodographCustomMeanMotions',
@@ -36,6 +37,10 @@ const ENGINE_SETTINGS = [
   'hodographTrimWindProfile', 'hodographMode', 'darkMode', 'readOut', 'verticalBarsWindSpeed', 'showStormMotions',
   'showEhiInWindBox', 'show3DHodograph', 'show3DHodoArrows', 'showCapeOnMap',
   'presetOverrides', 'efScale', 'defaultParcel', 'defaultMotion', 'exportFormat',
+  'showPI_ECape',  'showPI_NCAPE',  'showPI_CAPE',  'showPI_3CAPE', 'showPI_36CAPE',
+  'showPI_6CAPE',  'showPI_SUBDGZCAPE', 'showPI_DGZCAPE', 'showPI_SUBHGZCAPE',  
+  'showPI_HGZCAPE',  'showPI_CINH',  'showPI_LCL',  'showPI_LFC',  
+  'showPI_EL',  'showPI_MPL', 'showPI_LI',
 ];
 
 const COMPARISON_COLORS = ['rgb(0, 225, 255)', 'rgb(255, 0, 0)', 'rgb(246, 255, 0)', 'rgb(85, 255, 0)', 'rgb(170, 0, 255)', 'rgba(255, 255, 255, 1)'];

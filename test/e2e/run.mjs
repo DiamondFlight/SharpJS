@@ -161,9 +161,12 @@ try {
         return text.scrollWidth <= text.clientWidth + 1 && text.scrollHeight <= text.clientHeight + 1;
       })),
     'display checkbox text is clipped');
+    // Display/Graphics is grouped (SkewT, Parcel Insets, Hodograph): in each group the dropdowns
+    // come before that group's checkboxes.
     assert(await display.locator('select').evaluateAll((selects) => selects.every((select) => {
-      const firstCheckboxList = select.closest('.sjs-section').querySelector('.sjs-checkbox-list');
-      return Boolean(select.compareDocumentPosition(firstCheckboxList) & Node.DOCUMENT_POSITION_FOLLOWING);
+      const group = select.closest('.sjs-display-group') || select.closest('.sjs-section');
+      const firstCheckboxList = group.querySelector('.sjs-checkbox-list');
+      return !firstCheckboxList || Boolean(select.compareDocumentPosition(firstCheckboxList) & Node.DOCUMENT_POSITION_FOLLOWING);
     })), 'display dropdowns are not above the checkboxes');
     await sectionNav.getByRole('button', { name: 'Parcel' }).click();
     assert(await page.locator('#chart .sjs-section[data-section="parcel"]').isVisible(), 'parcel section did not open');
@@ -182,7 +185,32 @@ try {
 
   await check('analysis() matches the chart', async () => {
     const a = await page.evaluate(() => window.h.analysis({ parcel: 'MU', motion: 'RM' }));
-    assert(a.parcels.SB.cape === 2848 && a.kinematics.layers['0-1km'].srh === 260, JSON.stringify(a));
+    // Same values test/analysis.test.js pins for KOUN 1999-05-04 00Z.
+    assert(a.parcels.SB.cape === 2846 && a.kinematics.layers['0-1km'].srh === 270, JSON.stringify(a));
+  });
+
+  await check('Max 2-6 km LR marker follows its setting and hides without data', async () => {
+    const drawn = (t) => page.evaluate(async (txt) => {
+      const texts = [];
+      const proto = CanvasRenderingContext2D.prototype;
+      const orig = proto.fillText;
+      proto.fillText = function (s, ...a) { if (this.canvas.dataset.sjs === 'skewT') texts.push(String(s)); return orig.call(this, s, ...a); };
+      try {
+        if (txt) window.h.update({ sounding: txt });
+        else window.h.engine.redraw();
+      } finally { proto.fillText = orig; }
+      return texts.includes('Max LR');
+    }, t);
+    assert(await drawn(OUN), 'marker not drawn for KOUN');
+    await page.evaluate(() => window.h.setSettings({ showSkewTMaxLapseRate: false }));
+    assert(!(await drawn(null)), 'marker drawn with the setting off');
+    await page.evaluate(() => window.h.setSettings({ showSkewTMaxLapseRate: true }));
+    // Data that end at about 3.5 km AGL have no 2 km layer between 2 and 6 km.
+    const rows = OUN.split('%RAW%')[1].split('%END%')[0].trim().split(/\r?\n/);
+    const sfc = Number(rows[0].split(',')[1]);
+    const short = OUN.replace(/%RAW%[\s\S]*%END%/, `%RAW%\n${rows.filter((r) => Number(r.split(',')[1]) - sfc <= 3500).join('\n')}\n%END%`);
+    assert(!(await drawn(short)), 'marker drawn for data ending below 4 km AGL');
+    await page.evaluate((t) => window.h.update({ sounding: t }), OUN);
   });
 
   await check('screenshot is a 2000×1200 PNG', async () => {
@@ -213,7 +241,11 @@ try {
       const originalFillRect = prototype.fillRect;
       let mapInVwpPanel = false;
       prototype.fillRect = function (x, y, width, height) {
-        if (this.canvas.dataset.sjs === 'Values8' && x === 600 && y === 0 && width === 300 && height === 350) {
+        // The panel is laid out on a 900-wide grid scaled to the canvas width; the map takes
+        // the top-right 300 x 350 cell (in canvas pixels, since the inset resets the transform).
+        const gx = this.canvas.width / 900;
+        const near = (a, b) => Math.abs(a - b) < 0.5;
+        if (this.canvas.dataset.sjs === 'Values8' && near(x, 600 * gx) && y === 0 && near(width, 300 * gx) && height === 350) {
           mapInVwpPanel = true;
         }
         return originalFillRect.call(this, x, y, width, height);
@@ -289,7 +321,7 @@ try {
     assert(st[0].units === 'metric' && st[1].units === 'default', 'units leaked between charts');
     assert(/KOUN/.test(st[0].title) && /KBUF/.test(st[1].title), 'titles mixed up');
     const srh = await page.evaluate(() => [window.one.analysis().kinematics.layers['0-1km'].srh, window.two.analysis().kinematics.layers['0-1km'].srh]);
-    assert(srh[0] === 260, `chart one SRH ${srh[0]}`);
+    assert(srh[0] === 270, `chart one SRH ${srh[0]}`);
     await page.evaluate(() => window.one.destroy());
     assert(await page.locator('#one .sharpjs').count() === 0, 'destroy left markup behind');
     await page.evaluate(() => window.two.engine.LoadNewWind('LM'));

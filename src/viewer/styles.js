@@ -164,6 +164,48 @@ ${v('Values8')} { top: 55%; left: 0; height: 40% !important; width: 100% !import
 .sharpjs .skewthidden { visibility: hidden !important; }
 .sharpjs .vwphidden { visibility: hidden !important; }
 
+/* ───────── Desktop geometry: mirrors Screenshot() ─────────
+   Every panel sits at its Screenshot() rectangle on the 2000x1200 export grid, written as
+   percentages of the chart box (5:3), and each canvas is drawn at an internal size with the
+   same shape as that rectangle, so a canvas pixel scales by one factor in both directions
+   (1:1, no stretching) on the page and in the export. Borders become inset outlines so they
+   do not shrink the canvas box. Phones in portrait keep the stacked layout further below. */
+@media (min-width: 769px), (orientation: landscape) {
+  .sharpjs .sjs-viz { aspect-ratio: 2000 / 1200; }
+
+  .sharpjs .skewTInset,
+  .sharpjs .hodographInset,
+  .sharpjs .hodographInsetVWP,
+  ${v('Values1')}, ${v('Values2')}, ${v('Values3')}, ${v('Values4')}, ${v('Values5')},
+  ${v('Values6')}, ${v('Values7')}, ${v('Values8')} {
+    border: none;
+    outline: 1.5px solid var(--sjs-border);
+    outline-offset: -1.5px;
+  }
+
+  /* Skew-T block: 0,0 1100x800; children in % of that block */
+  .sharpjs .skewTInset { position: absolute; top: 0; left: 0; width: 55%; height: 66.6667%; }
+  ${v('skewTTitle')} { top: 0.25%; left: 0; width: 92.1212%; height: 4.75%; }
+  ${v('skewT')}, ${v('skewTOverHang')}, ${v('skewTOverHang2')} { top: 5%; left: 0; width: 73.6364%; height: 90%; }
+  ${v('barbs')} { top: 5%; left: 72%; width: 9.0909%; height: 90%; }
+  ${v('verticalBar')} { top: 4.875%; left: 80.4545%; width: 19.4545%; height: 90.125%; border-right: none; }
+  ${v('skewTNumbers')} { top: 95%; left: 0; width: 81.8182%; height: 5%; }
+
+  /* Hodograph: 1100,0 900x800 */
+  .sharpjs .hodographInset { top: 0; left: 55%; width: 45%; height: 66.6667%; }
+
+  /* Bottom row: 0,800 1100x400 and 1100,800 900x400 */
+  .sharpjs .skewTValues { top: 66.6667%; left: 0; width: 55%; height: 33.3333%; }
+  .sharpjs .hodographValues { top: 66.6667%; left: 55%; width: 45%; height: 33.3333%; }
+
+  /* VWP: hodograph 0,40 1200x1200 (runs past the bottom, as in the export); panels on the right */
+  .sharpjs .hodographInsetVWP { top: 3.3333%; left: 0; width: 60%; height: 100%; }
+  .sharpjs .hodographValuesVWP { top: 0; left: 60%; width: 40%; height: 100%; }
+  .sharpjs .Values5VWP { top: 0 !important; height: 36.6667% !important; }
+  ${v('Values7')} { top: 36.6667%; height: 18.3333% !important; }
+  ${v('Values8')} { top: 55%; height: 45% !important; }
+}
+
 /* Status overlays */
 .sharpjs .sjs-anim, .sharpjs .sjs-error {
   position: absolute; z-index: 5; margin: 0; visibility: hidden;

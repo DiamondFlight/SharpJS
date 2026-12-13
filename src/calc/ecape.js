@@ -1,7 +1,8 @@
 import { r_sat, ice_fraction, ice_fraction_deriv, ModifLerp, dwp_from_vaporpres, vp_from_spechum,
     dwp_from_spechum, dry_air_density, absHum, specHum, vp, spechum_from_dwp, rev_linear_interp, 
     linear_interp, entrainment_rate, updraft_radius, spec_heat_cap_of_moist_air, pres_at_hght,
-    PolarToCartesianDeg, CartesianToPolarDeg, LastItem, calc_ecape_ncape, calc_sr_wind, Constants
+    PolarToCartesianDeg, CartesianToPolarDeg, LastItem, calc_ecape_ncape, calc_sr_wind, Constants,
+    ecape_heights_msl
  } from './ecapeCalc.js';
 import {GetLayerByHght, GetLayerByPres, ConvertToInfo, ConvertToRaw, VirtTemp} from "../calc/skewtCalcs.js"
 import { celsiusToKelvin } from '../io/general.js';
@@ -72,7 +73,7 @@ function USALR(tmp_prcl, qv_prcl, tmp_env, qv_env, eRate){
  * @param {*} qt_e 
  * @returns {} saturated_adiabatic_lapse_rate idk :(
  */ 
-function SALR(tmp_prcl, qt_prcl, pres_prcl, tmp_env, qv_env, eRate, prate, warmest_mixed_phase_temp=273.15, coldest_mixed_phase_temp=253.13, qt_e){
+function SALR(tmp_prcl, qt_prcl, pres_prcl, tmp_env, qv_env, eRate, prate, warmest_mixed_phase_temp=273.15, coldest_mixed_phase_temp=253.15, qt_e){
     const omega = ice_fraction(tmp_prcl, warmest_mixed_phase_temp, coldest_mixed_phase_temp);
     const d_omega = ice_fraction_deriv(tmp_prcl, warmest_mixed_phase_temp, coldest_mixed_phase_temp);
 
@@ -211,11 +212,15 @@ export function ecape_parcel(pres, hght, tmp, dwp, u_wind, v_wind, atipv, e_swit
     var pHght = ParcelInfo.Start.H;
 
     if (e_switch == true){
-        var { ECape, NCape } = calc_ecape_ncape(hght, pres, tmp, SpecHum, u_wind, v_wind, Sounding, ilb, ilt, CSMot, passedInfo)
+        const StormMotion = passedInfo?.StormMotion;
+        if (!StormMotion || !Number.isFinite(StormMotion.x) || !Number.isFinite(StormMotion.y)) {
+            return null;
+        }
+        var { ECape, NCape } = calc_ecape_ncape(hght, pres, tmp, SpecHum, u_wind, v_wind, Sounding, ilb, ilt, StormMotion, passedInfo)
         ecape = ECape;
         ncape = NCape;
-        vsr = calc_sr_wind(pres, u_wind, v_wind, hght, ilb, ilt, CSMot);
-        storm_column_height = passedInfo.EL - pHght;
+        vsr = calc_sr_wind(pres, u_wind, v_wind, hght, ilb, ilt, StormMotion);
+        storm_column_height = ecape_heights_msl(passedInfo, hght, Sounding).el_z - pHght;
     }
 
     var epsilon = 0;
@@ -284,7 +289,6 @@ export function ecape_parcel(pres, hght, tmp, dwp, u_wind, v_wind, atipv, e_swit
             var ev_qv = linear_interp(hght, SpecHum, pHght);
 
             var dT_dz = 0;
-            var dqt_dz = 0;
 
             if (pa_switch == true){
                 dT_dz = SALR(pTemp, pQt, pPres, ev_Temp, ev_qv, entr_rate, prate, 273.15, 253.15, dqt_dz)

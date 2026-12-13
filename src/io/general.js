@@ -11,10 +11,13 @@ export function clamp(n, m, a) {
 
 /**
  * Check whether a numeric value falls inside the broad range accepted by this module.
+ * NaN, undefined and other non-numbers are rejected like the -9999 missing marker
+ * (SHARPpy utils.QC rejects masked and NaN values).
  * @param {number} val Value to check.
- * @returns {number} 1 when accepted and 0 when outside the accepted range (in unitless).
+ * @returns {number} 1 when accepted and 0 when missing or outside the accepted range (in unitless).
  */
 export function qc(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return 0;
   if (val < -998.0 || val > 2.0E+05) return 0;
   return 1;
 }

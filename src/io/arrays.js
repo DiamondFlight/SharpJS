@@ -2,7 +2,6 @@
  * Plain arrays → SharpJS sounding. This is the entry point for apps that already have a profile
  * in memory (model output, a radiosonde decoder, a database row, …).
  */
-import { DewFromTRh } from '../calc/skewtCalcs.js';
 import { Process } from './sharppy.js';
 import { withLocation } from './location.js';
 
@@ -25,17 +24,47 @@ function toCelsius(v, unit) {
   return v;
 }
 
-/** Heights (m) from the hypsometric equation, integrating up from `elevation` at the first level. */
-function hypsometricHeights(p, tC, elevation) {
-  const h = new Array(p.length).fill(NaN);
-  h[0] = elevation;
-  for (let i = 1; i < p.length; i++) {
-    const t0 = ok(tC[i - 1]) ? tC[i - 1] : tC[i];
-    const t1 = ok(tC[i]) ? tC[i] : t0;
-    const tMeanK = ((ok(t0) ? t0 : 15) + (ok(t1) ? t1 : 15)) / 2 + 273.15;
-    h[i] = h[i - 1] + (287.05 / 9.80665) * tMeanK * Math.log(p[i - 1] / p[i]);
+/** Saturation vapour pressure (hPa) over water, Bolton (1980) as in MetPy. */
+const satVapor = (tC) => 6.112 * Math.exp((17.67 * tC) / (tC + 243.5));
+
+/** Dewpoint (°C) from temperature (°C) and relative humidity (%), the inverse of satVapor (MetPy). */
+function dewFromRh(tC, rh) {
+  const lnE = Math.log((rh / 100) * satVapor(tC) / 6.112);
+  return (243.5 * lnE) / (17.67 - lnE);
+}
+
+/** Virtual temperature (°C) of a level, from its dewpoint when one is available. */
+function virtualTempC(l) {
+  if (!ok(l.t)) return NaN;
+  if (!ok(l.d)) return l.t;
+  const e = satVapor(l.d);
+  const w = (0.622 * e) / (l.p - e);
+  return (l.t + 273.15) * (1 + w / 0.622) / (1 + w) - 273.15;
+}
+
+/** Hypsometric thickness (m) between a lower and an upper level, with the layer-mean virtual temperature. */
+function thickness(lower, upper) {
+  const t0 = ok(virtualTempC(lower)) ? virtualTempC(lower) : virtualTempC(upper);
+  const t1 = ok(virtualTempC(upper)) ? virtualTempC(upper) : t0;
+  const tMeanK = ((ok(t0) ? t0 : 15) + (ok(t1) ? t1 : 15)) / 2 + 273.15;
+  return (287.05 / 9.80665) * tMeanK * Math.log(lower.p / upper.p);
+}
+
+/**
+ * Fill missing heights (m) with the hypsometric equation. With no heights at all the first level
+ * is at `elevation`; otherwise each missing height is integrated from the nearest valid one below
+ * (or, under the lowest valid height, downward from it).
+ */
+function fillHeights(levels, elevation) {
+  let first = levels.findIndex((l) => ok(l.h));
+  if (first === -1) {
+    first = 0;
+    levels[0].h = elevation;
   }
-  return h;
+  for (let i = first - 1; i >= 0; i--) levels[i].h = levels[i + 1].h - thickness(levels[i], levels[i + 1]);
+  for (let i = first + 1; i < levels.length; i++) {
+    if (!ok(levels[i].h)) levels[i].h = levels[i - 1].h + thickness(levels[i - 1], levels[i]);
+  }
 }
 
 /**
@@ -43,7 +72,7 @@ function hypsometricHeights(p, tC, elevation) {
  *
  * @param {object} profile
  * @param {number[]} profile.pressure          hPa (mb), required
- * @param {number[]} [profile.height]          m above sea level (computed from T and p when omitted)
+ * @param {number[]} [profile.height]          m above sea level (missing heights are computed from p, T and Td)
  * @param {number[]} profile.temperature       °C unless options.units.temperature says otherwise
  * @param {number[]} [profile.dewpoint]        °C (same unit as temperature) …
  * @param {number[]} [profile.relativeHumidity] … or relative humidity in %
@@ -84,7 +113,7 @@ export function fromArrays(profile, options = {}) {
       d = toCelsius(num(profile.dewpoint[i]), units.temperature);
     } else if (Array.isArray(profile.relativeHumidity) && ok(t)) {
       const rh = num(profile.relativeHumidity[i]);
-      if (ok(rh) && rh > 0) d = DewFromTRh(t, Math.min(100, rh));
+      if (ok(rh) && rh > 0) d = dewFromRh(t, Math.min(100, rh));
     }
     let wd = NaN;
     let ws = NaN;
@@ -106,10 +135,7 @@ export function fromArrays(profile, options = {}) {
   levels = levels.filter((l, i) => i === 0 || l.p < levels[i - 1].p);
   if (levels.length < 2) throw new Error('SharpJS: need at least two levels with valid pressure');
 
-  if (!levels.some((l) => ok(l.h))) {
-    const hs = hypsometricHeights(levels.map((l) => l.p), levels.map((l) => l.t), num(options.elevation) || 0);
-    levels.forEach((l, i) => { l.h = hs[i]; });
-  }
+  if (!levels.every((l) => ok(l.h))) fillHeights(levels, num(options.elevation) || 0);
 
   const cell = (v, digits = 4) => (ok(v) ? String(Math.round(v * 10 ** digits) / 10 ** digits) : String(MISSING));
   const title = options.title || 'Custom Sounding';
@@ -126,11 +152,14 @@ ${rows.join('\n')}
   sounding.Title = title;
   sounding.STitle = title;
 
-  // Omega in the scale the chart's omega bars expect: -omega(Pa/s) / 50.
+  // Sounding.OMEGA holds omega in the scale the chart's omega bars expect: -omega(Pa/s) / 50.
+  // The slice OM field (index 7) holds omega in Pa/s (negative = upward), like the other sources.
   const omegas = levels.map((l) => (ok(l.om) ? Math.round(200 * -l.om) / 10000 : 0));
   if (sounding.Sounding.Slice.length === levels.length) {
     sounding.Sounding.OMEGA = omegas;
-    sounding.Sounding.Slice.forEach((row, i) => { row[7] = omegas[i]; });
+    if (Array.isArray(profile.omega)) {
+      sounding.Sounding.Slice.forEach((row, i) => { row[7] = ok(levels[i].om) ? levels[i].om : MISSING; });
+    }
   }
 
   if (options.location) withLocation(sounding, options.location);

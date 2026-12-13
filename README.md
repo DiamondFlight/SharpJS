@@ -3,7 +3,7 @@
 Interactive Skew-T / hodograph sounding analysis that runs in the browser, plus a headless
 calculation core for Node and workers.
 
-![SharpJS showing the 00z launch for BMX from the 2011 Super Outbreak](app/public/SharpJS_Sounding_kbmx_20110428_0000.png)
+![SharpJS showing a HRRR BUFKIT model sounding from the March 14th, 2025 Tornado Outbreak near Jonesboro, AR](app/public/SharpJS_Sounding_hrrr_03_14_2025_23z_f004_valid_03_15_2025_03z_location_35_84n_90_64w.png)
 
 **Try it:** <https://diamondflight.github.io/sharpjs/>. Open a sounding file or drop it on the chart, pick a sample, or pull archived data.
 
@@ -198,6 +198,49 @@ a.indices.stpEffective;                  // 2.9
 `node examples/analyze.mjs path/to/sounding.txt`. The raw calculation functions (`LiftParcel`, `GetSRH`, `GetBM`,
 `wetlift`, …) are in `sharpjs/calc`.
 
+## Using the viewer
+
+**Load a sounding.** Use **Sounding** in the controls to open a file, or drop a file on the chart. Hold
+Shift while dropping to add it as a comparison overlay instead of replacing the chart. The site also has
+samples, and **Archive Data** loads observed RAOBs, BUFKIT model soundings, ACARS reports and NEXRAD VWPs.
+
+**Read the board.** The desktop page uses the same layout as the exported 2000 × 1200 PNG:
+
+| Where | What |
+| --- | --- |
+| Top left | Skew-T with wind barbs, temperature axis below, vertical bars (wind speed, RH, inferred temperature advection or the preset's plot) to the right |
+| Top right | Hodograph with storm motions |
+| Bottom left | Parcel table (SB / ML / MU / custom), lapse rates, and the parameter inset |
+| Bottom right | Kinematics by layer, plus the side panel (height graphs and PType/Theta-E boxes, tornado climatology, or winter stats) |
+
+On the left of the Skew-T, the coloured layer markers show:
+
+- **Blue:** the effective inflow layer, with its SRH.
+- **Pink:** the **PBL**, a bar from the surface to the PBL top.
+- **Orange:** the **Max LR** layer, the steepest 2 km layer between 2 and 6 km AGL. It's the layer behind the
+  "Max 2-6km LR" value in the lapse-rate box.
+
+A marker is hidden when its layer can't be found in the data. For example, the Max LR marker needs heights
+up to at least 4 km AGL.
+
+**Interact.**
+- Move the mouse over the Skew-T for a read-out of that level. Click it to freeze or release the read-out.
+- Scroll on the Skew-T or hodograph to zoom.
+- **Cursor Tools** turns on drawing a front on the hodograph or modifying the sounding (drag points or edit the
+  level table). The same section has Reset Skew-T and Reset hodograph.
+
+**Change what's shown.**
+- **Parcel** and **Storm Motion** pick the parcel and the motion used in the tables.
+- **Presets** switch the insets, vertical bars and side panel (tornado, severe, winter, fire and so on). They
+  are chosen automatically per sounding until you pin one.
+- **Display/Graphics** toggles individual overlays, for example *Planetary boundary layer (PBL)* and *Max 2-6 km
+  lapse-rate layer*.
+- **Help** (top right of the chart) explains the controls.
+
+**Export.** In **Sounding**, choose a data format (SHARPpy text, SharpJS text with omega, or CM1
+`input_sounding`) and use **Download .txt file**. **Save image** and **Copy image** give a 2000 × 1200 PNG of
+the board. **Add comparison…** and **Average several files…** are in the same section.
+
 ## Settings
 
 Everything a reader changes persists: units, skew, hodograph options, pinned presets, default parcel and storm
@@ -220,7 +263,7 @@ The display-setting keys are:
 
 - **Skew-T visibility:** `showSkewTTemperatureLines`, `showSkewTFZL`, `showSkewTWBZ0`,
   `showSkewTMixingRatio`, `showSkewTDryAdiabats`, `showSkewTMoistAdiabats`, `showSkewTEL`,
-  `showSkewTPBL`, `showSkewTInflowLayer`, `showSkewTWetBulb`, `showSkewTVirtualTemperature`,
+  `showSkewTPBL`, `showSkewTMaxLapseRate`, `showSkewTInflowLayer`, `showSkewTWetBulb`, `showSkewTVirtualTemperature`,
   `showSkewTECapeParcel`, `showSkewTDCapeParcel`, `showSkewTLCLLFC`, `showSkewTHeights`,
   `showSkewTParcelPath`.
 - **Hodograph visibility:** `showHodographBunkersMotions`, `showHodographCustomMeanMotions`,

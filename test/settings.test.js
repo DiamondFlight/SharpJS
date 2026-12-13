@@ -29,17 +29,32 @@ test('only changed keys are stored, so new defaults reach existing users', () =>
 
 test('Skew-T overlays default to visible and can be disabled', () => {
   const overlayKeys = [
+    'showSkewTHGZHighlight', 'showSkewTDGZHighlight',
     'showSkewTTemperatureLines', 'showSkewTFZL',
     'showSkewTWBZ0', 'showSkewTMixingRatio', 'showSkewTDryAdiabats',
-    'showSkewTMoistAdiabats', 'showSkewTEL', 'showSkewTPBL',
+    'showSkewTMoistAdiabats', 'showSkewTEL', 'showSkewTPBL', 'showSkewTMaxLapseRate',
     'showSkewTInflowLayer', 'showSkewTWetBulb', 'showSkewTVirtualTemperature',
     'showSkewTECapeParcel', 'showSkewTDCapeParcel', 'showSkewTLCLLFC',
     'showSkewTHeights', 'showSkewTParcelPath',
   ];
   assert.ok(overlayKeys.every((key) => DEFAULT_SETTINGS[key] === true));
+  assert.equal(DEFAULT_SETTINGS.hgzHighlightColor, '#FFFFFF');
+  assert.equal(DEFAULT_SETTINGS.dgzHighlightColor, '#FFA500');
   const settings = sanitizeSettings({ showSkewTTemperatureLines: false, showSkewTECapeParcel: false });
   assert.equal(settings.showSkewTTemperatureLines, false);
   assert.equal(settings.showSkewTECapeParcel, false);
+  assert.equal(DEFAULT_SETTINGS.hgzHighlightColor, '#FFFFFF');
+  assert.equal(DEFAULT_SETTINGS.dgzHighlightColor, '#FFA500');
+  const colors = sanitizeSettings({
+    showSkewTHGZHighlight: false,
+    hgzHighlightColor: '#123abc',
+    showSkewTDGZHighlight: false,
+    dgzHighlightColor: '#fedcba',
+  });
+  assert.equal(colors.showSkewTHGZHighlight, false);
+  assert.equal(colors.hgzHighlightColor, '#123abc');
+  assert.equal(colors.showSkewTDGZHighlight, false);
+  assert.equal(colors.dgzHighlightColor, '#fedcba');
 });
 
 test('Hodograph display options default on and validate ring and height choices', () => {

@@ -43,7 +43,8 @@ function flipY(motions) {
 /**
  * Select and round the public diagnostic fields from a parcel calculation.
  * @param {object|null} p Parcel result, including thermodynamic diagnostics.
- * @returns {object|null} Rounded parcel fields: pressure (in hPa), heights (in m), CAPE/CIN (in J/kg), and NCAPE (in UNK); or null.
+ * @returns {object|null} Rounded parcel fields: pressure (in hPa), start height (m MSL),
+ * LCL/LFC/EL/MPL (m AGL), CAPE/CIN (J/kg), and NCAPE; or null.
  */
 function summarizeParcel(p) {
   if (!p) return null;
@@ -243,9 +244,15 @@ export function levelAt(input, { pressure, height, agl = true } = {}) {
   let lvl;
   if (pressure != null) lvl = GetLayerByPres(Sound, Number(pressure));
   else if (height != null) {
-    // GetLayerByHght measures from the first level unless told the height is already MSL.
+    // GetLayerByHght measures AGL unless told the height is already MSL.
     lvl = GetLayerByHght(Sound, Number(height), agl);
   } else throw new Error('SharpJS: levelAt needs pressure or height');
+    if (lvl.OutOfRange) {
+      return {
+        pressure: null, height: null, temperature: null, dewpoint: null,
+        windDirection: null, windSpeed: null, wetbulb: null, virtualTemperature: null,
+      };
+    }
   return {
     pressure: round(lvl.P, 1),
     height: round(lvl.H, 0),

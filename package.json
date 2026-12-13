@@ -1,6 +1,6 @@
 {
   "name": "sharpjs",
-  "version": "v1.8.1",
+  "version": "1.9.0",
   "description": "Interactive Skew-T / hodograph sounding analysis for the browser, with a headless calculation core.",
   "keywords": [
     "meteorology",
@@ -61,7 +61,7 @@
     "test": "node --test test/*.test.js",
     "test:e2e": "node test/e2e/run.mjs",
     "lint": "eslint .",
-    "generate-docs": "jsdoc src/ -d docs"
+    "generate-docs": "jsdoc -r src/ -d docs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

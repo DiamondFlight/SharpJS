@@ -25,7 +25,7 @@ const MOTIONS = [
 const PRESET_LABELS = {
   WindLapse: { Default: 'Tornado', Severe: 'Surface-Based Severe/MCS', Dryline: 'Dryline/Confluence', Elevated: 'Elevated Severe/MCS', Winter: 'Winter', Fire: 'Fire' },
   Inset: { Default: 'Tornado', Severe: 'Severe/MCS', Ambient: 'Fog/Ambient', Winter: 'Winter', Fire: 'Fire' },
-  Vertical: { Default: 'Severe/Tornado', Winter: 'Winter', Fire: 'Fire' },
+  Vertical: { Default: 'Tornado', Severe: 'Severe Storms', Winter: 'Winter', Fire: 'Fire' },
   SidePanel: { Graph: 'Graph w/ Height', Tornado: 'Tornado Climatology (CONUS)', Winter: 'Winter Stats' },
 };
 const PRESET_TITLES = { WindLapse: 'Wind / Lapse', Inset: 'Inset Parameters', Vertical: 'Vertical Levels', SidePanel: 'Side Panel' };
@@ -33,6 +33,8 @@ const COLOR_TABLES = ['Default', 'SounderPY', 'Rainbow', 'Greyscale'];
 const SCALE_MODES = ['None', 'Storm Relative', 'Dynamic'];
 const SKEWS = { 0.5: 'Low', 0.625: 'Medium', 0.75: 'Default', 0.825: 'High' };
 const SKEWT_OPTIONS = [
+  ['showSkewTHGZHighlight', 'Hail-Growth-Zone highlight'],
+  ['showSkewTDGZHighlight', 'Dendritic-Growth-Zone highlight'],
   ['showSkewTTemperatureLines', 'Temperature lines (-10/-20/-30°C)'],
   ['showSkewTFZL', 'Freezing level (FZL)'],
   ['showSkewTWBZ0', 'Wet-bulb zero (WBZ0)'],
@@ -41,6 +43,7 @@ const SKEWT_OPTIONS = [
   ['showSkewTMoistAdiabats', 'Moist adiabats'],
   ['showSkewTEL', 'Equilibrium level (EL)'],
   ['showSkewTPBL', 'Planetary boundary layer (PBL)'],
+  ['showSkewTMaxLapseRate', 'Max 2-6 km lapse-rate layer'],
   ['showSkewTInflowLayer', 'Effective inflow layer'],
   ['showSkewTWetBulb', 'Wet-bulb temperature'],
   ['showSkewTVirtualTemperature', 'Virtual temperature'],
@@ -57,6 +60,24 @@ const HODOGRAPH_OPTIONS = [
   ['showHodographDeviantMotions', 'Deviant tornado left/right'],
   ['showHodographInflowRegion', 'Inflow region'],
   ['showHodographMap', 'Map'],
+];
+const PARCEL_INSET_OPTIONS = [
+  ['showPI_ECape', 'Entrainment Cape'],
+  ['showPI_NCAPE', 'Normalized Cape'],
+  ['showPI_CAPE', 'Cape'],
+  ['showPI_3CAPE', '0-3km Cape'],
+  ['showPI_36CAPE', '3-6km Cape'],
+  ['showPI_6CAPE', '0-6km Cape'],
+  ['showPI_SUBDGZCAPE', 'Pre Dendritic-Growth-Zone Cape'],
+  ['showPI_DGZCAPE', 'Dendritic-Growth-Zone Cape'],
+  ['showPI_SUBHGZCAPE', 'Pre Hail-Growth-Zone Cape'],
+  ['showPI_HGZCAPE', 'Hail-Growth-Zone Cape'],
+  ['showPI_CINH', 'Convective Inhibition'],
+  ['showPI_LCL', 'Lifted Condensation Level'],
+  ['showPI_LFC', 'Level of Free Convection'],
+  ['showPI_EL', 'Equilibrium Level'],
+  ['showPI_MPL', 'Maximum Parcel Level'],
+  ['showPI_LI', 'Lifted Index'],
 ];
 const UNITS = { default: 'Default (kt / °C)', metric: 'Metric', imperial: 'Imperial' };
 const EXPORTS = { Default: 'SHARPpy', SharpJS: 'SharpJS (SHARPpy + omega)', CM1: 'CM1 input_sounding' };
@@ -540,6 +561,22 @@ export function createControls(host, {
         ...SKEWT_OPTIONS.map(([key, title]) =>
           checkbox(key, title, (checked) => engine.applyState({ [key]: checked }))),
       ),
+      fieldRow(2,
+        field('HGZ highlight color', input('hgzHighlightColor', {
+          type: 'color',
+          onchange: (event) => engine.applyState({ hgzHighlightColor: event.target.value.toUpperCase() }),
+        })),
+        field('DGZ highlight color', input('dgzHighlightColor', {
+          type: 'color',
+          onchange: (event) => engine.applyState({ dgzHighlightColor: event.target.value.toUpperCase() }),
+        })),
+      ),
+    ),
+    H('div', { class: 'sjs-display-group' }, fieldRow(1,H('summary', {}, ''))),
+    H('details', { class: 'sjs-display-group', open: true },
+      H('summary', {}, 'Parcel Insets'),
+      ...PARCEL_INSET_OPTIONS.map(([key, title]) =>
+          checkbox(key, title, (checked) => engine.applyState({ [key]: checked }))),
     ),
     H('div', { class: 'sjs-display-group' }, fieldRow(1,H('summary', {}, ''))),
     H('details', { class: 'sjs-display-group', open: true },
@@ -660,7 +697,7 @@ export function createControls(host, {
    */
   function selectParcel(id) {
     engine.LoadNewParcel(id, id === 'CU' ? num(refs.parcelPressure) : undefined);
-    if (id !== 'CU') engine.applyState({ defaultParcel: id }, { redraw: false });
+    if (id !== 'CU') engine.applyState({ defaultParcel: id }, { redraw: true });
   }
 
   /**
@@ -740,7 +777,10 @@ export function createControls(host, {
     setChecked('hodoNumbers', state.hodographNumbers);
     setChecked('trimWind', state.hodographTrimWindProfile);
     for (const [key] of SKEWT_OPTIONS) setChecked(key, state[key]);
+    setValue('hgzHighlightColor', state.hgzHighlightColor);
+    setValue('dgzHighlightColor', state.dgzHighlightColor);
     for (const [key] of HODOGRAPH_OPTIONS) setChecked(key, state[key]);
+    for (const [key] of PARCEL_INSET_OPTIONS) setChecked(key, state[key]);
     setValue('exportFormat', state.exportFormat);
     setValue('efScale', state.efScale);
     setValue('sfcUnit', settings.surfaceTempUnit);

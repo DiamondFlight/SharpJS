@@ -102,6 +102,7 @@ export interface Wind { direction: number | null; speed: number | null }
 
 export interface ParcelSummary {
   startPressure: number | null;
+  /** m MSL */
   startHeight: number | null;
   cape: number | null;
   cin: number | null;
@@ -109,7 +110,8 @@ export interface ParcelSummary {
   cape6km: number | null;
   ecape: number | null;
   ncape: number | null;
-  /** heights in m AGL */
+  /** lcl/lfc/el/mpl: m AGL (relative to the surface level); null when missing, e.g. el/mpl
+   *  when the parcel is still buoyant at the top of the data */
   lcl: number | null;
   lfc: number | null;
   el: number | null;
@@ -182,6 +184,8 @@ export interface Settings {
   showSkewTMoistAdiabats: boolean;
   showSkewTEL: boolean;
   showSkewTPBL: boolean;
+  /** Orange marker for the Max 2-6 km lapse-rate layer, beside the PBL marker. */
+  showSkewTMaxLapseRate: boolean;
   showSkewTInflowLayer: boolean;
   showSkewTWetBulb: boolean;
   showSkewTVirtualTemperature: boolean;
@@ -195,6 +199,22 @@ export interface Settings {
   showHodographCorfidiMotions: boolean;
   showHodographDeviantMotions: boolean;
   showHodographInflowRegion: boolean;
+  showPI_ECape: boolean,
+  showPI_NCAPE: boolean,
+  showPI_CAPE: boolean,
+  showPI_3CAPE: boolean,
+  showPI_36CAPE: boolean,
+  showPI_6CAPE: boolean,
+  showPI_SUBDGZCAPE: boolean,
+  showPI_DGZCAPE: boolean,
+  showPI_SUBHGZCAPE: boolean,
+  showPI_HGZCAPE: boolean,
+  showPI_CINH: boolean,
+  showPI_LCL: boolean,
+  showPI_LFC: boolean,
+  showPI_EL: boolean,
+  showPI_MPL: boolean,
+  showPI_LI: boolean,
   hodographRingSpacing: 0 | 10 | 20 | 40;
   hodographMaxHeight: 12000 | 18000 | 24000;
   showHodographMap: boolean;
@@ -267,13 +287,14 @@ export function resolveAdapter(persist: PersistOption, key?: string): StorageAda
 export interface ChartState extends Pick<Settings,
   'units' | 'skewTSkew' | 'showSkewTTemperatureLines'
   | 'showSkewTFZL' | 'showSkewTWBZ0' | 'showSkewTMixingRatio' | 'showSkewTDryAdiabats'
-  | 'showSkewTMoistAdiabats' | 'showSkewTEL' | 'showSkewTPBL' | 'showSkewTInflowLayer'
+  | 'showSkewTMoistAdiabats' | 'showSkewTEL' | 'showSkewTPBL' | 'showSkewTMaxLapseRate' | 'showSkewTInflowLayer'
   | 'showSkewTWetBulb' | 'showSkewTVirtualTemperature' | 'showSkewTECapeParcel'
   | 'showSkewTDCapeParcel' | 'showSkewTLCLLFC' | 'showSkewTHeights' | 'showSkewTParcelPath'
   | 'showHodographBunkersMotions' | 'showHodographCustomMeanMotions'
   | 'showHodographCorfidiMotions' | 'showHodographDeviantMotions'
   | 'showHodographInflowRegion' | 'hodographRingSpacing' | 'hodographMaxHeight' | 'showHodographMap'
-  | 'darkMode'
+  | 'darkMode' | 'showPI_ECape' |  'showPI_NCAPE' |  'showPI_CAPE' |  'showPI_3CAPE' | 'showPI_36CAPE' | 'showPI_6CAPE'
+  | 'showPI_SUBDGZCAPE' |  'showPI_DGZCAPE' | 'showPI_SUBHGZCAPE' |  'showPI_HGZCAPE' |  'showPI_CINH' |  'showPI_LCL' |  'showPI_LFC' |  'showPI_EL' |  'showPI_MPL' |  'showPI_LI'
   | 'hodographNumbers' | 'hodographColorTable' | 'hodographScaleMode' | 'hodographTrimWindProfile'
   | 'hodographMode' | 'readOut' | 'verticalBarsWindSpeed' | 'showStormMotions' | 'show3DHodograph' | 'show3DHodoArrows' | 'showEhiInWindBox' | 'presetOverrides' | 'efScale'
   | 'defaultParcel' | 'defaultMotion' | 'exportFormat'> {

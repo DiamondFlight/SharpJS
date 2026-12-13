@@ -47,9 +47,11 @@ const avgAngle = (a, b) => {
  * Populate a VWP sounding's wind and thermodynamic profile columns from parsed radar levels.
  * @param {object} VWPSounding Sounding structure to update in place.
  * @param {object} P Parsed VWP product containing times, profiles, and wind levels.
+ * @param {boolean} [hasSurfaceWind=false] Whether the sounding's surface wind is a real observation
+ *   (a background sounding) rather than the standard-atmosphere skeleton's placeholder.
  * @returns {void} Updates the sounding's wind, pressure, height, temperature, moisture, and slice columns.
  */
-function fillVwpWindColumnsFromParse(VWPSounding, P) {
+function fillVwpWindColumnsFromParse(VWPSounding, P, hasSurfaceWind = false) {
   const rProf = P.profiles[P.times[0]];
   let sW = [];
   let sSlice = [];
@@ -99,16 +101,21 @@ function fillVwpWindColumnsFromParse(VWPSounding, P) {
   });
 
   for (let i = 0; i < rProf.length; i++) {
-    const ProfLyr = rProf[i];
+    const ProfLyr = { ...rProf[i] }; // do not modify the caller's parse result
     const Layer = GetLayerByHght(VWPSounding.Sounding, ProfLyr.altitude_km_agl * 1000);
 
     if (sH.includes(ProfLyr.altitude_km_agl * 1000)) {
       continue;
     }
 
-    if (i <= 0){
-      if (Math.abs(ProfLyr.speed_kts - surfLayer.WS) > 30 || windDirDiff(ProfLyr.direction_deg, surfLayer.WD) > 30){
-        ProfLyr.speed_kts = (rProf[1]== undefined  ? 0 : rProf[1].speed_kts + surfLayer.WS)/2; //(ProfLyr.speed_kts + Layer.WS)/2;
+    // Lowest-gate QC against the surface wind; only meaningful when that wind is a real observation.
+    const surfWindOk = hasSurfaceWind && Number.isFinite(surfLayer.WS) && surfLayer.WS >= 0 && Number.isFinite(surfLayer.WD) && surfLayer.WD >= 0;
+    // A calm or light surface wind has no meaningful direction (0/0 is common at 12Z), so the
+    // direction test applies only from 5 kt; the speed test always applies.
+    const surfDirOk = surfWindOk && surfLayer.WS >= 5;
+    if (i <= 0 && surfWindOk){
+      if (Math.abs(ProfLyr.speed_kts - surfLayer.WS) > 30 || (surfDirOk && Math.abs(windDirDiff(ProfLyr.direction_deg, surfLayer.WD)) > 30)){
+        ProfLyr.speed_kts = rProf[1] == undefined ? surfLayer.WS : (rProf[1].speed_kts + surfLayer.WS) / 2; //(ProfLyr.speed_kts + Layer.WS)/2;
         ProfLyr.direction_deg = rProf[1] == undefined ? surfLayer.WD : rProf[1].direction_deg; //avgAngle(ProfLyr.direction_deg, Layer.WD);
       }
     }
@@ -218,17 +225,22 @@ function buildNexradVwpSkeletonSoundingFromParse(P, snding) {
     return 15 - L * h;
   }
 
+  /** A background value, or the fallback when it is missing (0 C, 0 kt and 0 deg are valid values). */
+  const valueOr = (x, fallback) => (Number.isFinite(x) && x !== -9999 ? x : fallback);
+
   const slice = [];
   if (snding !== false){
     for (let h = h0Msl; h <= topMsl; h += step) {
-      const Lyr = GetLayerByHght(snding.Sounding, h);
-      const Pmb = Lyr.P || pressureMbAtHeightMsl(h);
-      const T = Lyr.T || tempCAtHeightMsl(h);
-      const D = Lyr.D || T-30;
-      const WD = Lyr.WD || 270;
-      const WS = Lyr.WS || 5;
-      const WB = Lyr.WB || T;
-      const OM = Lyr.OM || 0;
+      // h is MSL, like the background's heights, so it is not offset by the background surface.
+      let Lyr = GetLayerByHght(snding.Sounding, h, false);
+      if (!Lyr || Lyr.OutOfRange || Lyr.isAbove === true) Lyr = {};
+      const Pmb = valueOr(Lyr.P, pressureMbAtHeightMsl(h));
+      const T = valueOr(Lyr.T, tempCAtHeightMsl(h));
+      const D = valueOr(Lyr.D, T-30);
+      const WD = valueOr(Lyr.WD, 270);
+      const WS = valueOr(Lyr.WS, 5);
+      const WB = valueOr(Lyr.WB, T);
+      const OM = valueOr(Lyr.OM, 0);
       slice.push([Pmb, h, T, D, WD, WS, WB, OM]);
     }
   } else {
@@ -313,6 +325,6 @@ export function buildVwpSounding(input, options = {}) {
   built.Title = title;
   built.STitle = title;
   built.volumeUnix = volumeUnix;
-  fillVwpWindColumnsFromParse(built, parsed);
+  fillVwpWindColumnsFromParse(built, parsed, !!background);
   return built;
 }
