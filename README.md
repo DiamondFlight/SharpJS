@@ -3,7 +3,7 @@
 Interactive Skew-T / hodograph sounding analysis that runs in the browser, plus a headless
 calculation core for Node and workers.
 
-![SharpJS showing a HRRR BUFKIT model sounding from the March 14th, 2025 Tornado Outbreak near Jonesboro, AR](app/public/SharpJS_Sounding_hrrr_03_14_2025_23z_f004_valid_03_15_2025_03z_location_35_84n_90_64w.png)
+![SharpJS showing a HRRR BUFKIT model sounding from the March 14th, 2025 Tornado Outbreak near Jonesboro, AR before it began](app/public/SharpJS_Sounding_hrrr_03_14_2025_23z_f004_valid_03_15_2025_03z_location_35_84n_90_64w.png)
 
 **Try it:** <https://diamondflight.github.io/sharpjs/>. Open a sounding file or drop it on the chart, pick a sample, or pull archived data.
 
